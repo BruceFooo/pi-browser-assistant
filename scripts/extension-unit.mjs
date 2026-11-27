@@ -469,6 +469,21 @@ check('new tab recorded as opened by pi', statusAfterOpen.opened.includes(newId)
 const listText = (await call('browser_list_tabs')).result?.text ?? ''
 check('list_tabs marks followed and opened-by-pi', new RegExp(`\\[${newId}\\][^\\n]*\\n[^\\n]*<< opened-by-pi`).test(listText) && /<< followed/.test(listText), listText)
 
+// How many fellow pi share this browser comes from the broker roster. The extension also
+// holds a connection record for the link it dialed (keyed by bridge port) and one for the
+// side panel: counting those records once told a lone pi that a second pi was driving its
+// browser, which is the bug these two checks pin down.
+const settle = async () => { await new Promise((resolve) => setTimeout(resolve, 30)) }
+const roster = (sessions) => onMessage({ piba: 'sessions', port: 47861, detail: JSON.stringify({ bridgePort: 47861, extensionLinked: true, sessions }) }, { id: 'offscreen' }, () => {})
+roster([{ key: 'pi-1', label: 'first pi', pid: 1 }, { key: 'pi-2', label: 'second pi', pid: 2 }])
+await settle()
+const twoRoster = (await call('browser_list_tabs')).result?.text ?? ''
+check('list_tabs reports a second pi when the roster has one', /1 other pi is\/are driving this same browser/.test(twoRoster), twoRoster.slice(0, 220))
+roster([{ key: 'pi-1', label: 'first pi', pid: 1 }])
+await settle()
+const oneRoster = (await call('browser_list_tabs')).result?.text ?? ''
+check('list_tabs does not count the port link as a second pi', !/other pi/.test(oneRoster), oneRoster.slice(0, 220))
+
 const readNew = await call('browser_snapshot', { tab: newId })
 check('background tab readable while another tab is followed', readNew.ok === true && /URL: https:\/\/docs\.test\/guide/.test(readNew.result?.text ?? ''), JSON.stringify(readNew.error ?? readNew.result?.text?.slice(0, 80)))
 

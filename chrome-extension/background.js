@@ -1282,7 +1282,12 @@ async function listTabs(caller) {
   // One set of pi-owned tabs for the whole browser, so a tab another pi opened is
   // marked the same way as one this pi opened - and browser_release_tabs clears all
   // of them, not just the caller's (ADR-0002).
-  const others = connectionList().filter((entry) => entry.connected && entry.key !== (caller ?? currentConnection()).key)
+  // The count of fellow pi comes from the broker roster. The extension's own connection
+  // records are not that count: they also hold the link the extension dialed, keyed by
+  // bridge port, and the side panel's caller - neither is a pi, and counting records once
+  // made a lone pi believe a second one was driving its browser.
+  const roster = Array.isArray(memory.piRoster?.sessions) ? memory.piRoster.sessions : []
+  const others = roster.filter((entry) => entry.key !== (caller ?? currentConnection()).key)
   return {
     text: `${tabs.length} tab(s). Follow a tab with browser_follow_tab {"tab": id}, then drive it.${others.length > 0 ? `\n${others.length} other pi is/are driving this same browser: one followed tab (currently ${memory.followed === null ? 'none' : memory.followed}${memory.followedBy ? `, followed by ${memory.followedBy}` : ''}), and browser_release_tabs clears every tab pi opened.` : ''}\n\n${lines.join('\n')}`,
     json: { tabs: tabs.map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, followed: memory.followed === tab.id, openedByPi: memory.opened.has(tab.id) })) },
