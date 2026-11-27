@@ -344,11 +344,14 @@ extension code (in a normal browser the Reload button on `chrome://extensions` i
 - The extension badge sits at `off` and its log says `no pi broker answering on 47860-47867` → the
   broker is down, or it runs under a different data directory than the extension is reading, so the
   tokens do not match (`~/.pi/agent/pi-browser-assistant/`). Start the broker and press Reconnect.
-- A second pi cannot join and says `another pi with this session key is already registered` → the
-  broker still holds the previous connection of that same conversation (a pi process that died
-  without closing its socket). It drops the dead one after ~30 seconds of silence; `/piba status`
-  shows what the broker has. Two *different* conversations never collide - each registers its own
-  key and shares the one browser link.
+- The panel counts more pi than are working, or one row keeps an old name after the session
+  changed → two pi share one session key. The key is pi's session id (`src/index.ts`), and a pi
+  that resumed an older conversation can hold an id another live process still holds. The newest
+  registration for a key now wins: the older link is closed and the entry is renamed
+  (`src/broker.ts` `registerSession`), so a switch or rename shows up immediately even when the
+  process keeps one socket. Restart the side that shows the stale row (`/piba restart`, or resume
+  it as a new session); `/piba status` shows what the broker holds. Two *different* conversations
+  share the one browser link under their own keys and never merge into one row.
 - The panel or the toolbar popup says `the extension worker did not answer` while the toolbar
   badge is `on` and pi's browser tools work → the link is fine; the *shape* of the status
   reply is wrong. Both pages accept a reply only if it carries `ok: true` (`popup.js`,

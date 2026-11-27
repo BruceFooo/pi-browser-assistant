@@ -39,7 +39,9 @@ _Avoid_: session (when meaning browser state), client
 **pi session**:
 A pi conversation, identified by pi's session id. Identity is used for routing and
 attribution only; it owns no browser state and is never chosen in the UI.
-_Avoid_: primary session, active session (both removed)
+Its key is a routing tag rather than an identity: a switch or a rename re-registers the
+same connection under a new key, and the newest registration for a key wins.
+_Avoid_: primary session, active session (both removed), "session = connection"
 
 **Caps**:
 The caller's budget for a call: `snapshotMaxChars`, `maxInteractiveItems`,

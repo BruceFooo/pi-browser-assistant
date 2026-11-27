@@ -243,6 +243,27 @@ try {
   const backDup = await dup2.next((f) => f.t === 'tool.result' && f.id === 9)
   check(backDup.ok === true, 'the surviving socket keeps calling tools after the older one went')
 
+  // The same socket may register again: pi does that when its session is switched or
+  // renamed mid-life (src/session-link.ts setKey / setLabel). It used to be refused, so
+  // the key and label stayed frozen at whatever the process started with and a switch
+  // never reached the panel or the routing.
+  send(dup2.ws, { t: 'register', token, key: 'sess-renamed', label: 'renamed mid-life', pid: 99 })
+  const okMoved = await dup2.next((f) => f.t === 'register.ok')
+  check(okMoved.sessionKey === 'sess-renamed', 'a re-register on the same socket is accepted')
+  // Constrain on the payload, not just the frame type: every register and drop pushes a
+  // roster frame, so an unconstrained next() here would return one buffered earlier.
+  const rosterMoved = await dup2.next((f) => f.t === 'sessions' && Array.isArray(f.sessions)
+    && f.sessions.some((entry) => entry.key === 'sess-renamed'))
+  // One entry for the new key, the old key gone, and no second entry added: the roster
+  // holds one row per pi session, so the panel cannot count a pi that is not there.
+  const renamedEntries = rosterMoved.sessions.filter((entry) => entry.key === 'sess-renamed')
+  check(
+    renamedEntries.length === 1
+      && renamedEntries[0].label === 'renamed mid-life'
+      && !rosterMoved.sessions.some((entry) => entry.key === 'sess-dup'),
+    `a re-register renames the entry instead of adding one (${JSON.stringify(rosterMoved.sessions)})`,
+  )
+
   // The hand-off file is diagnostics only: pi finds the broker by probing the
   // fixed BROKER_PORT, and the extension learns the ports from GET /piba/config.
   // It must NOT carry the token: /piba/config withholds the token while a browser

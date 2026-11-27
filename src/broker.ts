@@ -537,10 +537,12 @@ export class PibaBroker {
       return
     }
     if (frame.t === 'register') {
-      if (link.key !== '') {
-        this.sendToSession(link, { t: 'register.reject', code: 'bad-args', message: 'this socket is already registered' })
-        return
-      }
+      // A pi may register again on the SAME socket: pi does that when its session id or
+      // title changes mid-life (src/session-link.ts setKey / setLabel). It used to be
+      // refused here, which left the broker routing under the key and label the process
+      // started with for the whole life of that process - a switch was invisible. One
+      // collision rule now covers both cases: newest registration wins, the older link
+      // is closed (registerSession).
       if (!sameSecret(this.token, frame.token)) {
         this.sendToSession(link, { t: 'register.reject', code: 'not-connected', message: 'bad token: this pi does not share the broker token' })
         link.ws.close(CLOSE_POLICY, 'bad token')
@@ -577,6 +579,13 @@ export class PibaBroker {
    * A session is a routing tag, not a scope: the browser state (followed tab,
    * pi-owned tabs) belongs to the extension and is shared as-is (ADR-0002), so a
    * joining session inherits nothing and a leaving one orphans nothing.
+   *
+   * The key is a routing tag too, not an identity: pi re-registers with the key of
+   * whichever pi session currently owns this process - on a new socket after a
+   * reconnect, or on the same socket when a session is switched or renamed mid-life.
+   * Two live pi processes, or two sockets of one process, may briefly claim one key:
+   * the newest registration takes it and the older link is closed, so a key never
+   * routes to a pi that no longer exists and the roster keeps one entry per session.
    */
   private registerSession(link: SessionLink, frame: Extract<SessionFrame, { t: 'register' }>): void {
     if (link.registerTimer !== undefined) clearTimeout(link.registerTimer)
