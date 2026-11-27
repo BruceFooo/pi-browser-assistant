@@ -1,5 +1,7 @@
 # pi Browser Assistant
 
+English | [中文](README.zh-CN.md)
+
 Two halves that together give pi (and any other local agent) control of your real
 Chrome/Edge browser:
 
@@ -9,7 +11,36 @@ Chrome/Edge browser:
 | middle layer | `src/broker.ts` (`npm run broker`, or `service/piba-broker.xml`) | `piba-broker`: keeps the one browser link and multiplexes every pi onto it |
 | browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.7.1 |
 
-The pi side starts automatically with pi. The browser side you install once by hand.
+The pi side starts automatically with pi. The browser side you install once by hand —
+see [INSTALL.md](INSTALL.md).
+
+```mermaid
+flowchart TB
+    subgraph PIS["pi sessions (N at once, each its own process)"]
+        TOOLS["src/tools.ts<br/>29 browser_* tools + /piba command"]
+        BRIDGE["src/bridge.ts BrowserBridge<br/>call queue, no browser state"]
+        SLINK["src/session-link.ts<br/>dials the broker, registers this pi's key"]
+        TOOLS --> BRIDGE --> SLINK
+    end
+    subgraph BROKER["piba-broker — src/broker.ts (hard dependency, one process)"]
+        BSES["listener :47870 /piba/session<br/>one ws per pi process"]
+        BEXT["listener :47860..47867 /piba/bridge<br/>the ONE extension link"]
+        BSES -- "serialize calls naming the same tab" --> BEXT
+    end
+    subgraph CHROME["Chrome / Edge — pi Browser Assistant extension"]
+        OFF["offscreen.js<br/>keeps the socket alive (workers get killed)"]
+        BG["background.js — THE browser state:<br/>followed tab, pi-owned tabs,<br/>element generations, approvals, badge"]
+        DT["devtools.js (chrome.debugger):<br/>capture, console, inspect, network"]
+        CT["content.js (per frame):<br/>snapshot, click, type, press,<br/>scroll, get_text, wait"]
+        UI["panel.js / popup.js:<br/>capture switch, approvals, raw call"]
+        OFF -- "chrome.runtime.sendMessage" --> BG
+        BG --> CT
+        BG --> DT
+        UI -.-> BG
+    end
+    SLINK -- "ws 127.0.0.1:47870 /piba/session<br/>(bearer token, loopback only)" --> BSES
+    BEXT -- "ws 127.0.0.1:47860..47867 /piba/bridge<br/>(the extension finds the broker by probing)" --> OFF
+```
 
 ```
 pi (browser_snapshot …)                          Chrome
