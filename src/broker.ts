@@ -53,7 +53,6 @@ import {
   HELLO_TIMEOUT_MS,
   PING_INTERVAL_MS,
   REGISTER_TIMEOUT_MS,
-  SESSION_MEMORY_TTL_MS,
   SESSION_PATH,
   parseFrame,
   parseSessionFrame,
@@ -65,17 +64,6 @@ import {
 } from './protocol.ts'
 import { CLOSE_GOING_AWAY, CLOSE_NORMAL, CLOSE_POLICY, acceptUpgrade, type WsConnection } from './ws.ts'
 import { VERSION } from './version.ts'
-
-/** Per-session browser state the broker keeps, so a re-linked session is told what it left behind. */
-interface SessionMemory {
-  key: string
-  label: string
-  /** The tab this session was last following. */
-  followed: number | null
-  /** Tabs this session opened. The extension enforces this; the broker mirrors it for hints and for migration. */
-  opened: Set<number>
-  seenAt: number
-}
 
 /** One connected pi session. */
 interface SessionLink {
@@ -142,9 +130,6 @@ export class PibaBroker {
   /** session link id -> session's call id -> broker call id. */
   private readonly sessionCalls = new Map<number, Map<number, number>>()
   private readonly sessions = new Map<number, SessionLink>()
-  private readonly memory = new Map<string, SessionMemory>()
-  /** pid -> the session key that process last used, so a fork inherits its tabs. */
-  private readonly lastKeyByPid = new Map<number, string>()
   private readonly queues = new Map<string | number, Promise<void>>()
   private toolNames = new Set<string>()
   private stopping = false
@@ -397,7 +382,7 @@ export class PibaBroker {
     this.sendToExtension({ t: 'hello.ok', caps: this.caps() })
     this.log(`browser extension linked (${describeExtension(info)}); ${this.sessions.size} session(s) waiting`)
     for (const [, session] of this.sessions) {
-      this.sendToSession(session, { t: 'event', type: 'extension.linked', detail: describeExtension(info) })
+      this.sendToSession(session, { t: 'event', type: 'extension.linked', detail: JSON.stringify(info ?? {}) })
     }
   }
 
@@ -587,8 +572,11 @@ export class PibaBroker {
   }
 
   /**
-   * Adopt a session, hand it what it left behind, and tell every other session
-   * who is on the browser now.
+   * Register a session and tell every other session who is on the browser now.
+   *
+   * A session is a routing tag, not a scope: the browser state (followed tab,
+   * pi-owned tabs) belongs to the extension and is shared as-is (ADR-0002), so a
+   * joining session inherits nothing and a leaving one orphans nothing.
    */
   private registerSession(link: SessionLink, frame: Extract<SessionFrame, { t: 'register' }>): void {
     if (link.registerTimer !== undefined) clearTimeout(link.registerTimer)
@@ -599,61 +587,13 @@ export class PibaBroker {
     link.tools = Array.isArray(frame.tools) ? frame.tools.filter((name) => typeof name === 'string') : []
     for (const name of link.tools) this.toolNames.add(name)
 
-    // A pi that switched session inside the same process gets the previous
-    // session's browser state: pi's fork/compaction or a switch keeps the same
-    // human sitting at the same browser, and "which tabs did I open" must not
-    // reset to nothing.
-    const inheritedKey = this.inheritKeyFor(frame, link)
-    const memory = this.memoryFor(link.key, link.label, inheritedKey)
-    if (inheritedKey !== null && inheritedKey !== link.key) {
-      // A switch asks the extension to close what the previous session opened, except
-      // the tab it was following - that one is the handoff. An empty list means the pi
-      // process itself came back (reload, crash, restart), where the tabs stay open.
-      const bySwitch = typeof frame.previousKey === 'string' && frame.previousKey === inheritedKey
-      const close = bySwitch ? [...memory.opened].filter(tab => tab !== memory.followed) : []
-      this.sendToExtension({ t: 'event', type: 'session.migrate', detail: JSON.stringify({ from: inheritedKey, to: link.key, close }) })
-      for (const tab of close) memory.opened.delete(tab)
-      this.log(`session state moved ${inheritedKey} -> ${link.key} (${memory.opened.size} tab(s)${close.length > 0 ? `, asked the extension to close ${close.length}` : ''})`)
-    }
-    if (link.pid !== null) this.lastKeyByPid.set(link.pid, link.key)
-
     this.sendToSession(link, {
       t: 'register.ok',
       sessionKey: link.key,
       extensionLinked: this.state.extensionLinked,
-      leftover: { followed: memory.followed, opened: [...memory.opened] },
     })
     this.broadcastSessions()
     this.log(`session registered: ${link.label} (${link.key.slice(0, 8)}) -> ${this.sessions.size} live`)
-  }
-
-  /** Which older session key, if any, this session inherits browser state from. */
-  private inheritKeyFor(frame: Extract<SessionFrame, { t: 'register' }>, link: SessionLink): string | null {
-    if (typeof frame.previousKey === 'string' && frame.previousKey !== '' && this.memory.has(frame.previousKey)) return frame.previousKey
-    if (link.pid !== null) {
-      const previous = this.lastKeyByPid.get(link.pid)
-      if (previous !== undefined && previous !== link.key && this.memory.has(previous)) return previous
-    }
-    return null
-  }
-
-  /** Per-session browser memory, created (or inherited) on demand. */
-  private memoryFor(key: string, label: string, inheritFrom: string | null): SessionMemory {
-    let memory = this.memory.get(key)
-    if (memory === undefined) {
-      const source = inheritFrom === null ? null : this.memory.get(inheritFrom) ?? null
-      memory = {
-        key,
-        label,
-        followed: source?.followed ?? null,
-        opened: new Set(source?.opened ?? []),
-        seenAt: Date.now(),
-      }
-      this.memory.set(key, memory)
-    }
-    memory.label = label
-    memory.seenAt = Date.now()
-    return memory
   }
 
   private dropSession(link: SessionLink): void {
@@ -672,72 +612,44 @@ export class PibaBroker {
     }
     link.pending.clear()
     this.sessionCalls.delete(link.id)
-    const left = link.key === '' ? undefined : this.memory.get(link.key)
-    if (left !== undefined) left.seenAt = Date.now()
-    this.sweepMemory()
     this.broadcastSessions()
     this.log(`session left: ${link.label || link.key} (${this.sessions.size} live)`)
   }
 
-  /** Forget sessions that have been gone long enough that nobody will resume them. */
-  private sweepMemory(): void {
-    const cutoff = Date.now() - SESSION_MEMORY_TTL_MS
-    const live = new Set([...this.sessions.values()].map((session) => session.key))
-    for (const [key, memory] of this.memory) {
-      if (live.has(key)) continue
-      if (memory.seenAt >= cutoff) continue
-      this.memory.delete(key)
-    }
-    for (const [pid, key] of this.lastKeyByPid) {
-      if (!this.memory.has(key)) this.lastKeyByPid.delete(pid)
-    }
-  }
-
   /**
-   * A session-side notice. `session.release` means the pi asked the extension to
-   * stop treating its tabs as owned; anything else is forwarded to the extension
-   * so its panel can show what the other sessions are doing.
+   * A session-side notice, forwarded to the extension so its panel can show what
+   * the other sessions are doing.
    * @param link - the session that sent it.
    * @param type - notice type.
    * @param detail - optional payload.
    */
   private handleSessionEvent(link: SessionLink, type: string, detail: string | undefined): void {
-    if (type === 'session.release') {
-      const memory = this.memory.get(link.key)
-      if (memory !== undefined) {
-        memory.opened.clear()
-        memory.followed = null
-        memory.seenAt = Date.now()
-      }
-      this.sendToExtension({ t: 'event', type: 'session.release', detail: JSON.stringify({ key: link.key, detail: detail ?? '' }) })
-      return
-    }
-    this.sendToExtension({ t: 'event', type, detail })
+    this.sendToExtension({ t: 'event', type: `${type} ${link.label || link.key}`, detail })
   }
 
   private broadcastSessions(): void {
-    const detail = JSON.stringify({
-      bridgePort: this.state.bridgePort,
-      extensionLinked: this.state.extensionLinked,
-      sessions: [...this.sessions.values()].map((session) => ({
-        key: session.key,
-        label: session.label,
-        pid: session.pid,
-        opened: this.memory.get(session.key)?.opened.size ?? 0,
-      })),
-    })
-    for (const [, session] of this.sessions) this.sendToSession(session, { t: 'sessions', detail })
-    // The extension owns the per-session followed tab and tab list, so it wants the
-    // roster too - carried as an event frame, because `sessions` is a session-side
-    // frame type the extension's parser does not know.
+    const sessions = [...this.sessions.values()].map((session) => ({
+      key: session.key,
+      label: session.label,
+      pid: session.pid,
+    }))
+    // pi keeps the roster structured: it renders it in /piba status and needs the
+    // broker's own view of the extension link, not each session's stale copy.
+    for (const [, session] of this.sessions) {
+      this.sendToSession(session, { t: 'sessions', extensionLinked: this.state.extensionLinked, bridgePort: this.state.bridgePort, sessions })
+    }
+    // The extension shows how many pi share its browser, and names the one behind
+    // an action. Carried as an event frame with a JSON string, because `sessions`
+    // is a session-side frame type the extension's parser does not know.
+    const detail = JSON.stringify({ bridgePort: this.state.bridgePort, extensionLinked: this.state.extensionLinked, sessions })
     this.sendToExtension({ t: 'event', type: 'sessions', detail })
   }
 
   // --------------------------------------------------------------- relay
 
   /**
-   * Forward one session's call to the extension, stamped with that session's key,
-   * and serialize it against other calls touching the same tab.
+   * Forward one session's call to the extension, stamped with that session's key
+   * and its own caps, and serialize it against other calls touching the same tab.
    */
   private relayToExtension(link: SessionLink, frame: Extract<SessionFrame, { t: 'tool.call' }>): void {
     const key = queueKeyFor(frame.name, frame.args)
@@ -792,6 +704,7 @@ export class PibaBroker {
       args: frame.args ?? {},
       expiresAt: Date.now() + CALL_QUEUE_TTL_MS,
       s: link.key,
+      caps: frame.caps ?? this.caps(),
     })
     if (!sent) {
       this.relay.delete(extId)
@@ -820,7 +733,6 @@ export class PibaBroker {
     link.pending.delete(call.sessionId)
     this.sessionCalls.get(link.id)?.delete(frame.id)
     if (frame.ok) {
-      this.recordBrowserState(call.name, call.args, frame.result, link)
       this.sendToSession(link, { t: 'tool.result', id: call.sessionId, ok: true, result: frame.result ?? {} })
       return
     }
@@ -830,33 +742,6 @@ export class PibaBroker {
       ok: false,
       error: { code: frame.error?.code ?? 'action-failed', message: frame.error?.message ?? 'the browser action failed' },
     })
-  }
-
-  /**
-   * Mirror the tab bookkeeping the extension keeps, so a session that reconnects
-   * is told what it left behind and a fork can inherit it.
-   *
-   * The extension remains the authority (it enforces "you may only close tabs you
-   * opened"); this mirror only drives hints.
-   */
-  private recordBrowserState(name: string, args: Record<string, unknown>, result: ToolResult | undefined, link: SessionLink): void {
-    const memory = this.memoryFor(link.key, link.label, null)
-    const tab = typeof args.tab === 'number' ? args.tab : null
-    if (name === 'browser_open_tab') {
-      const opened = newTabIdFrom(result)
-      if (opened === null) return
-      memory.opened.add(opened)
-      memory.followed = opened
-    } else if (name === 'browser_follow_tab' && tab !== null) {
-      memory.followed = tab
-    } else if (name === 'browser_close_tab' && tab !== null) {
-      memory.opened.delete(tab)
-      if (memory.followed === tab) memory.followed = null
-    } else if (name === 'browser_release_tabs') {
-      memory.opened.clear()
-      memory.followed = null
-    }
-    memory.seenAt = Date.now()
   }
 
   private cancelSessionCall(link: SessionLink, sessionId: number): void {
@@ -941,23 +826,6 @@ function queueKeyFor(name: string, args: Record<string, unknown>): string | numb
   const tab = (args as { tab?: unknown })?.tab
   if (typeof tab === 'number') return tab
   return `controlled:${name === 'browser_snapshot' || name === 'browser_get_text' ? 'read' : 'write'}`
-}
-
-/**
- * Read the new tab id out of a `browser_open_tab` result.
- *
- * The extension is the authority on tab ids (it is what decides who owns a tab);
- * this mirror only drives the "you left N tabs behind" hint, so a result whose
- * shape is not recognised is skipped rather than guessed at.
- * @param result - the tool result the extension sent back.
- * @returns the new tab id, or null when it cannot be read.
- */
-function newTabIdFrom(result: ToolResult | undefined): number | null {
-  if (result === undefined || result === null) return null
-  const json = result.json as { tab?: unknown } | undefined
-  if (json !== undefined && typeof json.tab === 'number') return json.tab
-  const prose = /tab[^\d]{0,4}(\d+)/i.exec(String(result.text ?? ''))
-  return prose === null ? null : Number(prose[1])
 }
 
 function loopbackHost(req: IncomingMessage): boolean {

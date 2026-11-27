@@ -16,10 +16,15 @@ import {
   BROKER_PORT,
   CALL_QUEUE_TTL_MS,
   DEFAULT_CALL_TIMEOUT_MS,
+  DEFAULT_MAX_INTERACTIVE_ITEMS,
+  DEFAULT_SNAPSHOT_MAX_CHARS,
   HEALTH_PATH,
   SESSION_PATH,
   SESSION_RECONNECT_MS,
+  clampSnapshotChars,
   parseSessionFrame,
+  type BrokerRosterEntry,
+  type BridgeCaps,
   type SessionFrame,
   type ToolResult,
 } from './protocol.ts'
@@ -36,12 +41,8 @@ export interface SessionLinkState {
   sessionKey: string
   /** True when the broker reports a live extension behind the link. */
   extensionLinked: boolean
-  /**
-   * Browser state the broker kept for the session this one replaced: the tab it
-   * was following and the tabs that session opened. Non-null means a handoff
-   * happened, which is what `/piba` shows to confirm a switch actually moved.
-   */
-  leftover: { followed: number | null; opened: number[] } | null
+  /** What the browser-side extension reported about itself, when the broker passed it through. */
+  extension: { version?: string, browser?: string, extensionId?: string } | null
   /** instanceId of the broker this link is registered with. */
   brokerInstanceId: string | null
   /** Last link failure, for the status line. */
@@ -61,7 +62,7 @@ export interface SessionCallOptions {
   queueKey?: string | number
   /** Abandon the call when the tool call is aborted. */
   signal?: AbortSignal
-  /** Accepted for symmetry with the bridge; the budget is negotiated by caps. */
+  /** Snapshot budget for this call, as part of the caller's caps. */
   snapshotMaxChars?: number
 }
 
@@ -103,13 +104,7 @@ interface BrokerInfo {
 }
 
 /** A session the broker currently has registered, for `/piba` and the panel. */
-export interface BrokerRosterEntry {
-  key: string
-  label?: string
-  pid?: number
-  opened?: number[]
-  lastSeenAt?: number
-}
+export type { BrokerRosterEntry } from './protocol.ts'
 
 const OPEN_HANDSHAKE_MS = 2_000
 /**
@@ -146,7 +141,17 @@ export class SessionLink {
   private label: string
   private pid: number
   private tools: string[]
-  private previousKey: string | undefined
+
+  /**
+   * This pi's own limits, stamped on every call. They size the answer for this
+   * caller's context window, so they are never shared with another session.
+   */
+  private caps: BridgeCaps = {
+    snapshotMaxChars: DEFAULT_SNAPSHOT_MAX_CHARS,
+    maxInteractiveItems: DEFAULT_MAX_INTERACTIVE_ITEMS,
+    screenshot: true,
+    tools: [],
+  }
 
   private socket: WebSocket | null = null
   /** Bumped on every deliberate close so a stale socket cannot retrigger anything. */
@@ -168,7 +173,7 @@ export class SessionLink {
     brokerPort: null,
     sessionKey: '',
     extensionLinked: false,
-    leftover: null,
+    extension: null,
     brokerInstanceId: null,
     lastError: null,
     reconnectAttempts: 0,
@@ -176,6 +181,8 @@ export class SessionLink {
 
   /** Kept alive while pending calls exist, for the error message. */
   private lastProbe: BrokerInfo | null = null
+  /** The roster as the broker itself last reported it, on every register and change. */
+  private rosterFromBroker: BrokerRosterEntry[] = []
   private probeInFlight: Promise<BrokerInfo | null> | null = null
 
   /** The shared piba token the broker checks on register. */
@@ -185,7 +192,7 @@ export class SessionLink {
 
   constructor(
     token: string,
-    info: { key: string; label?: string; pid?: number; tools?: string[]; previousKey?: string },
+    info: { key: string; label?: string; pid?: number; tools?: string[] },
     onEvent: SessionEventListener = () => {},
   ) {
     this.token = token
@@ -194,13 +201,13 @@ export class SessionLink {
     this.label = info.label ?? ''
     this.pid = info.pid ?? process.pid
     this.tools = info.tools ?? []
-    this.previousKey = info.previousKey
+    this.caps = { ...this.caps, tools: this.tools }
     this.state.sessionKey = info.key
   }
 
   /** Snapshot of the link state. */
   get status(): SessionLinkState {
-    return { ...this.state, leftover: this.state.leftover ? { ...this.state.leftover, opened: [...this.state.leftover.opened] } : null }
+    return { ...this.state }
   }
 
   /** The session key this link speaks for right now. */
@@ -213,14 +220,50 @@ export class SessionLink {
     return this.state.connected
   }
 
-  /** Browser state handed over by the session this one replaced. */
-  get hasInheritedState(): boolean {
-    return this.state.leftover !== null
+  /**
+   * Pass one notice through to the extension (and from there to its panel) on
+   * behalf of this session: `browser: ...` lines the human can see even when the
+   * pi's own terminal is not in front of them.
+   * @param type - notice type, e.g. `browser:user-closed-tab`.
+   * @param detail - optional payload.
+   * @returns true when the frame went out.
+   */
+  notify(type: string, detail?: string): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false
+    this.sendRaw({ t: 'event', type, detail })
+    return true
+  }
+
+  /**
+   * Name the session this link speaks for. The key is attribution only - the
+   * browser state is shared (ADR-0002) - but the panel and the other sessions have
+   * to be told, so a change mid-life re-registers on the open socket.
+   * @param key - the session key pi is speaking for now.
+   */
+  setKey(key: string): void {
+    if (key === this.keyInternal) return
+    this.keyInternal = key
+    this.state.sessionKey = key
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools })
+    }
+  }
+
+  /**
+   * Rename this session for the panel and the broker log.
+   * @param label - human-readable handle.
+   */
+  setLabel(label: string): void {
+    if (label === this.label) return
+    this.label = label
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools })
+    }
   }
 
   /** Which sessions the broker currently has registered, as reported by the broker. */
   get roster(): BrokerRosterEntry[] {
-    return Array.isArray(this.lastProbe?.sessions) ? (this.lastProbe?.sessions as BrokerRosterEntry[]) : []
+    return this.rosterFromBroker
   }
 
   /**
@@ -275,7 +318,7 @@ export class SessionLink {
     return this.enqueue(key, () => this.dispatch(name, args, options))
   }
 
-  /** Ask the extension to release the tabs this session opened. Best effort. */
+  /** Ask the browser to release the tabs pi opened. Best effort. */
   async releaseTabs(): Promise<void> {
     if (!this.state.connected) return
     try {
@@ -286,28 +329,28 @@ export class SessionLink {
   }
 
   /**
-   * Re-register this link under a new session key, keeping the socket.
-   * This is what makes a session switch cheap: the broker moves the followed tab
-   * and the tab list from the old key to the new one.
-   * @param info - new key/label/tools; omitted fields keep their current value.
+   * Set this pi's limits for the calls that follow.
+   * @param caps - the limits to advertise; omitted fields keep their current value.
    */
-  async rekey(info: { key?: string; label?: string; tools?: string[]; pid?: number }): Promise<SessionLinkState> {
-    if (info.key !== undefined && info.key !== this.keyInternal) {
-      this.previousKey = this.keyInternal
-      this.keyInternal = info.key
+  setCaps(caps: Partial<BridgeCaps>): void {
+    this.caps = {
+      ...this.caps,
+      ...(caps.snapshotMaxChars !== undefined ? { snapshotMaxChars: clampSnapshotChars(caps.snapshotMaxChars) } : {}),
+      ...(caps.maxInteractiveItems !== undefined ? { maxInteractiveItems: caps.maxInteractiveItems } : {}),
+      ...(caps.screenshot !== undefined ? { screenshot: caps.screenshot } : {}),
+      ...(caps.tools !== undefined ? { tools: [...caps.tools] } : {}),
     }
-    if (info.label !== undefined) this.label = info.label
-    if (info.tools !== undefined) this.tools = info.tools
-    if (info.pid !== undefined) this.pid = info.pid
-    if (this.socket !== null && this.state.connected) {
-      this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools, previousKey: this.previousKey })
-    }
-    return this.status
+  }
+
+  /** The limits this link stamps on its calls. */
+  get capsAdvertised(): BridgeCaps {
+    return { ...this.caps, tools: [...this.caps.tools] }
   }
 
   /** Keep the tool list fresh, since the broker reports it to the panel. */
   setTools(tools: string[]): void {
     this.tools = [...tools]
+    this.caps = { ...this.caps, tools: this.tools }
   }
 
   /** Resolve once the link is registered; reject after `timeoutMs`. */
@@ -367,7 +410,7 @@ export class SessionLink {
       socket.addEventListener('open', () => {
         this.socket = socket
         this.state.brokerPort = BROKER_PORT
-        this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools, previousKey: this.previousKey })
+        this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools })
       })
       socket.addEventListener('message', event => {
         if (this.socket !== socket) return
@@ -378,7 +421,6 @@ export class SessionLink {
           this.state.sessionKey = frame.sessionKey
           this.state.extensionLinked = frame.extensionLinked === true
           this.state.brokerInstanceId = this.lastProbe?.instanceId ?? null
-          this.state.leftover = frame.leftover ?? null
           this.state.lastError = null
           this.state.reconnectAttempts = 0
           this.clearRetryTimer()
@@ -406,6 +448,10 @@ export class SessionLink {
         this.rejectAll(new SessionLinkError('bridge-down', why))
         this.failWaiters(new SessionLinkError('bridge-down', why))
         this.onEvent('disconnected', why)
+        // The broker restarting is routine operations, not an error a human has to
+        // notice: this link re-registers on its own, and the browser state it lost
+        // never existed - the browser state lives in the extension (ADR-0002).
+        if (this.socket === null) this.scheduleRetry()
         finish(false)
       })
       socket.addEventListener('error', () => {
@@ -469,7 +515,10 @@ export class SessionLink {
       this.pending.set(id, { resolve, reject, timer, name, queuedAt: Date.now(), sent: false })
       const abort = () => this.cancel(id)
       options.signal?.addEventListener('abort', abort)
-      this.sendRaw({ t: 'tool.call', id, name, args, expiresAt: Date.now() + timeoutMs })
+      const caps = options.snapshotMaxChars !== undefined
+        ? { ...this.caps, snapshotMaxChars: clampSnapshotChars(options.snapshotMaxChars) }
+        : this.caps
+      this.sendRaw({ t: 'tool.call', id, name, args, expiresAt: Date.now() + timeoutMs, caps })
       const call = this.pending.get(id)
       if (call !== undefined) call.sent = true
       if (options.signal?.aborted === true) this.cancel(id)
@@ -495,17 +544,26 @@ export class SessionLink {
         if (call === undefined) return
         clearTimeout(call.timer)
         if (frame.ok) call.resolve(frame.result)
-        else call.reject(new SessionLinkError(frame.code, frame.message ?? `the browser refused ${call.name}`))
+        else call.reject(new SessionLinkError(frame.error?.code ?? 'action-failed', frame.error?.message ?? `the browser refused ${call.name}`))
         return
       }
       case 'event':
-        if (frame.type === 'extension.linked') this.state.extensionLinked = true
-        if (frame.type === 'extension.unlinked') this.state.extensionLinked = false
+        if (frame.type === 'extension.linked') {
+          this.state.extensionLinked = true
+          this.state.extension = parseExtensionInfo(frame.detail)
+        }
+        if (frame.type === 'extension.unlinked') {
+          this.state.extensionLinked = false
+          this.state.extension = null
+        }
         this.onEvent(frame.type, frame.detail)
         return
       case 'sessions':
+        // The broker's own view of the link plus who else is on it. This is what
+        // keeps /piba status honest after the broker restarts underneath us.
         this.state.extensionLinked = frame.extensionLinked === true
-        this.onEvent('sessions', frame.detail)
+        this.rosterFromBroker = Array.isArray(frame.sessions) ? frame.sessions : []
+        this.onEvent('sessions', `${this.rosterFromBroker.length} pi on this broker`)
         return
       case 'error':
         this.state.lastError = `${frame.code}: ${frame.message}`
@@ -589,4 +647,27 @@ export class SessionLink {
     }
     this.pending.clear()
   }
+}
+
+/**
+ * The broker passes what the extension said about itself as JSON in the
+ * `extension.linked` event, so pi can name the browser it is driving.
+ * @param detail - the event payload, expected to be a JSON object.
+ * @returns the extension identity, or null when the payload is not one.
+ */
+function parseExtensionInfo(detail: string | undefined): SessionLinkState['extension'] {
+  let parsed: unknown = null
+  try {
+    parsed = JSON.parse(String(detail ?? '{}'))
+  } catch {
+    return null
+  }
+  if (parsed === null || typeof parsed !== 'object') return null
+  const info = parsed as { version?: unknown, browser?: unknown, extensionId?: unknown }
+  const text = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined)
+  const version = text(info.version)
+  const browser = text(info.browser)
+  const extensionId = text(info.extensionId)
+  if (version === undefined && browser === undefined && extensionId === undefined) return null
+  return { version, browser, extensionId }
 }

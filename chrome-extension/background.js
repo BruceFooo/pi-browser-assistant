@@ -27,24 +27,26 @@ const DEFAULT_MAX_ITEMS = 60
 // accurate: one loopback WebSocket, no page content leaves the browser.
 const OFFSCREEN_JUSTIFICATION = 'keeps one loopback WebSocket to the pi coding agent running on this machine alive while the service worker is suspended'
 
-// Several pi sessions can be live on this machine at once, and the offscreen
-// document keeps one socket per bridge. Everything that belongs to ONE pi (which
-// tab it follows, which tabs it opened, the snapshot budget that pi asked for) is
-// therefore kept per session, so that one pi cannot close or re-follow another
-// pi's tabs and one pi's budget cannot shrink another pi's snapshots. What stays
-// browser-global is deliberately shared: the element numbering bands (the same
-// page gives the same numbers), the user's switches, the capture, and the consent
-// approvals.
+// One pi process keeps one socket to the piba broker, and the broker multiplexes
+// every pi session on this machine over that single extension link. So the browser
+// is not per pi: the followed tab and the tabs pi owns are stored ONCE, globally
+// (GLOSSARY.md, docs/adr/0002). Two pi driving one Chrome share one followed tab -
+// the last follow wins, and the log and the panel say who did it - and any pi may
+// close a tab another pi opened, while a human's own tab stays untouchable. What
+// stays per pi is only what describes the caller: its caps (how much snapshot text
+// it can take, whether screenshots are allowed) and its snapshot delta baseline.
+// The session key survives for that and for attribution - `which pi followed this
+// tab` - and it scopes nothing.
 
 /**
- * One pi session's view of the browser.
- * @param {string} key - the session key (the bridge port, or 'default' for calls
- *   that arrive without a port).
- * @param {number|null} port - the bridge port, when known.
- * @param {string|null} instanceId - the bridge instance, when known.
- * @returns {object} a fresh session.
+ * One pi link's side of the conversation: identity, transport state, caps. It holds
+ * no browser state, because the browser has one followed tab, not one per pi.
+ * @param {string} key - the broker session key, or the bridge port as text.
+ * @param {number|null} port - the port the socket sits on, when known.
+ * @param {string|null} instanceId - the pi instance, when known.
+ * @returns {object} a fresh connection record.
  */
-function newSession(key, port, instanceId) {
+function newConnection(key, port, instanceId) {
   return {
     key,
     port: typeof port === 'number' ? port : null,
@@ -55,22 +57,24 @@ function newSession(key, port, instanceId) {
     lastError: null,
     seenAt: 0,
     caps: { snapshotMaxChars: DEFAULT_MAX_CHARS, maxInteractiveItems: DEFAULT_MAX_ITEMS, screenshot: true, tools: [] },
-    followed: null,
-    opened: new Set(),
   }
 }
 
 /** In-memory mirror of chrome.storage.session state (service worker restarts). */
 const memory = {
-  /** session key -> session. */
-  sessions: new Map(),
-  /** the session port-less calls and the panel act on. */
-  primary: null,
+  /** connection key -> connection record (identity + caps only). */
+  connections: new Map(),
+  /** the one tab every pi shares: whichever of them followed last. */
+  followed: null,
+  /** who followed it, so the panel can say so. */
+  followedBy: null,
+  /** tabs any pi opened: one set, so one release clears it and any pi may close any of it. */
+  opened: new Set(),
   generations: new Map(),
   /** the last transport-level failure (no bridge found, no offscreen document). */
   lastError: null,
-  /** the roster the piba broker last broadcast: pi sessions sharing one link. */
-  brokerRoster: null,
+  /** the roster the piba broker last broadcast: which pi share this browser. */
+  piRoster: null,
   controlEnabled: true,
   devtoolsEnabled: false,
   captureEnabled: false,
@@ -78,187 +82,102 @@ const memory = {
 }
 
 /**
- * @param {number|string|null} port - the bridge port a message names, if any.
- * @param {string|null} [instanceId] - the bridge instance id, when known.
- * @param {{create?: boolean}} [opts] - pass create:false to only look up.
- * @returns {object} the session that message belongs to.
+ * @param {number|string|null} key - a broker session key, or a bridge port.
+ * @param {string|null} [instanceId] - the pi instance id, when known.
+ * @returns {object} the connection that message belongs to (created if new).
  */
-function sessionFor(port, instanceId = null, opts = {}) {
-  const key = typeof port === 'number' ? String(port) : String(port ?? memory.primary ?? 'default')
-  let session = memory.sessions.get(key)
-  if (session === undefined) {
-    if (opts.create === false) return null
-    session = newSession(key, typeof port === 'number' ? port : null, instanceId)
-    memory.sessions.set(key, session)
+function connectionFor(key, instanceId = null) {
+  const name = typeof key === 'number' ? String(key) : String(key ?? 'default')
+  let connection = memory.connections.get(name)
+  if (connection === undefined) {
+    connection = newConnection(name, typeof key === 'number' ? key : null, instanceId)
+    memory.connections.set(name, connection)
   }
-  // A bridge that restarts on the same port is a new pi session: its followed tab
-  // and its opened tabs belong to a pi process that no longer exists.
-  if (instanceId !== null && session.instanceId !== null && session.instanceId !== instanceId) {
-    log('sw', `pi on port ${key} restarted (instance ${String(session.instanceId).slice(0, 8)} -> ${String(instanceId).slice(0, 8)}): dropping its followed tab and its ${session.opened.size} opened tab(s)`)
-    session.followed = null
-    session.opened = new Set()
+  // A pi that restarts under the same key is a new process: the panel should stop
+  // showing its old name, but the browser state is not its property to drop.
+  if (instanceId !== null && connection.instanceId !== null && connection.instanceId !== instanceId) {
+    log('sw', `pi restarted (instance ${String(connection.instanceId).slice(0, 8)} -> ${String(instanceId).slice(0, 8)})`)
   }
-  if (instanceId !== null) session.instanceId = instanceId
-  return session
+  if (instanceId !== null) connection.instanceId = instanceId
+  connection.seenAt = Date.now()
+  return connection
 }
 
-/** @returns {Array<object>} every known session. */
-function sessionList() {
-  return [...memory.sessions.values()]
+/** @returns {Array<object>} every known connection. */
+function connectionList() {
+  return [...memory.connections.values()]
 }
 
 /**
- * The session to use when a message does not name one: the one the user or pi
- * last used, else the newest linked one.
- * @returns {object} a session (created when this is the first message at all).
+ * The connection to answer with when a message names none: the pi that worked most
+ * recently, so its caps apply. Never a browser state decision - there is one
+ * browser state, and it is not on a connection.
+ * @returns {object} a connection record (created when this is the first message).
  */
-function primarySession() {
-  const known = sessionList()
-  if (known.length === 0) return sessionFor('default')
-  const wanted = memory.primary === null ? null : memory.sessions.get(memory.primary)
-  if (wanted !== null && wanted !== undefined) return wanted
-  const linked = known.filter((session) => session.connected).sort((a, b) => b.seenAt - a.seenAt)
-  return linked.length > 0 ? linked[0] : known.sort((a, b) => b.seenAt - a.seenAt)[0]
+function currentConnection() {
+  const known = connectionList()
+  if (known.length === 0) return connectionFor('default')
+  const linked = known.filter((connection) => connection.connected).sort((a, b) => b.seenAt - a.seenAt)
+  if (linked.length > 0) return linked[0]
+  return known.sort((a, b) => b.seenAt - a.seenAt)[0]
 }
 
-/** @returns {boolean} whether any pi session is linked right now. */
+/** @returns {boolean} whether any pi is linked right now. */
 function anyConnected() {
-  return sessionList().some((session) => session.connected)
+  return connectionList().some((connection) => connection.connected)
 }
 
 /**
- * A piba broker tells us a pi session changed its id: pi forks a fresh session when
- * it compacts the context, and a session switch re-registers the same pi under a new
- * key. The followed tab and the tabs pi opened belong to that pi session, not to the
- * id, so carry them over instead of orphaning them.
- * @param {string} detail - JSON `{from,to,close}` as the broker sends it; `close` is the
- * list of tabs the old session opened that the switch wants shut (never the followed tab).
+ * Remember which pi sessions the broker is multiplexing over this one link, so the
+ * panel can say how many pi share the browser and name the one behind an action.
+ * @param {string} detail - JSON `{bridgePort,extensionLinked,sessions:[{key,label,pid}]}`.
  * @returns {void} nothing.
  */
-function migrateSession(detail) {
-  const parsed = parseDetail(detail)
-  const from = typeof parsed.from === 'string' ? parsed.from : ''
-  const to = typeof parsed.to === 'string' ? parsed.to : ''
-  if (from === '' || to === '' || from === to) return
-  const previous = memory.sessions.get(from)
-  if (previous === undefined) return
-  const current = memory.sessions.get(to)
-  if (current === undefined) {
-    memory.sessions.delete(from)
-    previous.key = to
-    memory.sessions.set(to, previous)
-  } else {
-    if (current.followed === null) current.followed = previous.followed
-    for (const tabId of previous.opened) current.opened.add(tabId)
-    memory.sessions.delete(from)
+function notePiRoster(detail) {
+  let parsed = null
+  try {
+    parsed = JSON.parse(String(detail ?? '{}'))
+  } catch {
+    return
   }
-  const kept = memory.sessions.get(to)
-  if (kept === undefined) return
-  if (memory.primary === from) memory.primary = to
-  // The broker sends `close` when a pi switched session inside one process: the tabs the
-  // previous session opened are shut, except the one it was following (that one is the
-  // handoff). It sends `close: []` when the pi process itself came back, so a restart or
-  // a crash keeps the browser exactly as the human left it.
-  const close = Array.isArray(parsed.close)
-    ? parsed.close.filter((id) => typeof id === 'number' && Number.isFinite(id) && id !== kept.followed)
-    : []
-  for (const tabId of close) kept.opened.delete(tabId)
-  if (close.length > 0) void closeOrphanedTabs(close)
-  log('sw', `pi session ${to.slice(0, 8)} took over the browser state of ${from.slice(0, 8)} (followed ${String(kept.followed)}, ${kept.opened.size} pi-owned tab(s))`)
-  void persist()
-}
-
-/**
- * Close tabs a pi session left behind after a switch. Only ever called with tab ids the
- * broker attributes to that session, so a human's own tabs are never touched.
- * @param {number[]} tabIds - tabs to close.
- * @returns {Promise<void>} resolves once each tab is gone or found already closed.
- */
-async function closeOrphanedTabs(tabIds) {
-  let closed = 0
-  for (const tabId of tabIds) {
-    try {
-      await chrome.tabs.remove(tabId)
-      closed += 1
-    } catch {
-      // Already closed, or Chrome refused (an app window): not worth failing the handoff.
-    }
-  }
-  if (closed > 0) log('sw', `closed ${closed} tab(s) the previous pi session had open`)
-}
-
-/**
- * Remember the roster of pi sessions the broker is multiplexing over this one link,
- * so the panel can say how many pi are sharing the browser.
- * @param {string} detail - JSON `{bridgePort,extensionLinked,sessions:[{key,label,pid,opened}]}`.
- * @returns {void} nothing.
- */
-function noteBrokerRoster(detail) {
-  const parsed = parseDetail(detail)
-  if (!Array.isArray(parsed.sessions)) return
-  memory.brokerRoster = {
+  if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.sessions)) return
+  memory.piRoster = {
     at: Date.now(),
     bridgePort: typeof parsed.bridgePort === 'number' ? parsed.bridgePort : null,
     extensionLinked: parsed.extensionLinked === true,
     sessions: parsed.sessions,
   }
-  // The roster is the only place the extension learns what a broker-fed session is
-  // called, and the panel labels sessions by name now that they have no port.
+  // The roster is the only place the extension learns what a broker-fed pi is
+  // called, so the panel can name the pi behind an action.
   for (const entry of parsed.sessions) {
     const key = typeof entry.key === 'string' ? entry.key : ''
     const label = typeof entry.label === 'string' ? entry.label.trim() : ''
-    const session = key === '' ? undefined : memory.sessions.get(key)
-    if (session !== undefined && label !== '') session.label = label
+    const connection = key === '' ? undefined : memory.connections.get(key)
+    if (connection !== undefined && label !== '') connection.label = label
   }
-  log('sw', `broker roster: ${parsed.sessions.length} pi session(s) share one extension link (${parsed.sessions.map((entry) => String(entry.key ?? '').slice(0, 8)).join(', ')})`)
+  log('sw', `broker roster: ${parsed.sessions.length} pi session(s) share this browser (${parsed.sessions.map((entry) => String(entry.key ?? '').slice(0, 8)).join(', ')})`)
 }
 
 /**
- * A pi asked the broker to stop treating its tabs as owned (the counterpart of
- * browser_release_tabs), so forget what we attributed to that session key.
- * @param {string} detail - JSON `{key,detail}` as the broker sends it.
- * @returns {void} nothing.
+ * Name the pi a call or message came from, and make it the one the panel describes.
+ * @param {number|string|null} key - broker session key or bridge port.
+ * @param {string|null} [instanceId] - the pi instance id, when known.
+ * @returns {object} the connection.
  */
-function releaseSessionState(detail) {
-  const parsed = parseDetail(detail)
-  const key = typeof parsed.key === 'string' ? parsed.key : ''
-  const session = key === '' ? null : memory.sessions.get(key)
-  if (session === null || session === undefined) return
-  log('sw', `pi session ${key.slice(0, 8)} released its ${session.opened.size} tab(s); the tabs stay open and are no longer pi-owned`)
-  session.opened = new Set()
-  session.followed = null
-  void persist()
+function noteCall(key, instanceId = null) {
+  return connectionFor(key, instanceId)
 }
 
 /**
- * @param {string|undefined} detail - a JSON payload the broker attached to an event.
- * @returns {object} the parsed payload, or an empty object when it is not JSON.
+ * Render a connection as a name: pi's label when the broker gave one, else its key.
+ * @param {object|null} connection - the connection to name.
+ * @returns {string} the name.
  */
-function parseDetail(detail) {
-  try {
-    const parsed = JSON.parse(String(detail ?? ''))
-    return parsed !== null && typeof parsed === 'object' ? parsed : {}
-  } catch {
-    return {}
-  }
-}
-
-/**
- * Name the session a call belongs to and make it the primary one, so the panel
- * and port-less messages follow the pi that is actually working.
- * @param {number|null} port - the bridge port named by the message, if any.
- * @param {string|null} [instanceId] - the bridge instance id, when known.
- * @returns {object} the session.
- */
-function touchSession(port, instanceId = null) {
-  const session = sessionFor(port, instanceId)
-  session.seenAt = Date.now()
-  // A number is a bridge port and a non-empty string is a broker session key: both
-  // mean this pi is the one working, so the panel and port-less messages follow it.
-  if (typeof port === 'number' || (typeof port === 'string' && port !== '') || memory.primary === null) {
-    memory.primary = session.key
-  }
-  return session
+function nameOf(connection) {
+  if (connection === null || connection === undefined) return 'pi'
+  const label = typeof connection.label === 'string' && connection.label !== '' ? connection.label : null
+  if (label !== null) return label
+  return String(connection.key ?? '').slice(0, 8) || 'pi'
 }
 
 // ---------------------------------------------------------------- log ring
@@ -310,7 +229,7 @@ async function discoverBridge() {
       // instead of reconnecting with a config that can only be refused.
       if (body.token === '' && bridgeConfig !== null && bridgeConfig.port === body.port && bridgeConfig.token !== '') {
         bridgeConfig = { ...bridgeConfig, wsPath: body.wsPath, version: body.version ?? bridgeConfig.version }
-        log('sw', `pi on port ${port} withholds its token while an extension is connected; keeping the token already in hand`)
+        log('sw', `the broker on port ${port} withholds its token while an extension is connected; keeping the token already in hand`)
         return bridgeConfig
       }
       bridgeConfig = {
@@ -319,14 +238,15 @@ async function discoverBridge() {
         token: body.token,
         instanceId: body.instanceId ?? null,
         version: body.version ?? null,
+        role: body.role ?? null,
       }
-      log('sw', `found pi on port ${port} (instance ${String(bridgeConfig.instanceId).slice(0, 8)}, pi ${String(bridgeConfig.version)})`)
+      log('sw', `found the piba broker on port ${port} (instance ${String(bridgeConfig.instanceId).slice(0, 8)}, v${String(bridgeConfig.version)})`)
       return bridgeConfig
     } catch (error) {
       misses.push(`${port}: ${String(error && error.name)} ${String(error && error.message).slice(0, 90)}`)
     }
   }
-  memory.lastError = `no pi bridge answering on ${BRIDGE_PORTS.join(', ')}`
+  memory.lastError = `no piba broker answering on ${BRIDGE_PORTS.join(', ')}`
   log('sw', `${memory.lastError} (${misses.join(' | ')})`, 'error')
   return null
 }
@@ -390,11 +310,12 @@ async function discoverAllBridges() {
           token: body.token,
           instanceId: body.instanceId ?? null,
           version: body.version ?? null,
+          role: body.role ?? null,
         })
         continue
       }
       if (spareToken === '') {
-        misses.push(`${port}: withholds its token and no other bridge has given us one`)
+        misses.push(`${port}: withholds its token and no other listener has given us one`)
         continue
       }
       found.push({
@@ -403,23 +324,25 @@ async function discoverAllBridges() {
         token: spareToken,
         instanceId: body.instanceId ?? null,
         version: body.version ?? null,
+        role: body.role ?? null,
       })
     } catch (error) {
       misses.push(`${port}: ${String(error && error.name)} ${String(error && error.message).slice(0, 90)}`)
     }
   }
   if (found.length === 0) {
-    log('sw', `no pi bridge answering on ${BRIDGE_PORTS.join(', ')} (${misses.join(' | ')})`, 'error')
+    log('sw', `no piba broker answering on ${BRIDGE_PORTS.join(', ')} (${misses.join(' | ')})`, 'error')
     return []
   }
   const ports = found.map((config) => config.port).join(',')
   if (ports !== lastAllPorts) {
     lastAllPorts = ports
-    // One line per pi session, because that is the unit an operator reasons about.
+    // One line per listener: in broker mode there is normally exactly one, and
+    // naming it as the broker is what an operator expects to read back.
     for (const config of found) {
-      log('sw', `found pi on port ${config.port} (instance ${String(config.instanceId).slice(0, 8)}, pi ${String(config.version)})`)
+      log('sw', `found ${config.role === 'broker' ? 'the piba broker' : 'a pi bridge'} on port ${config.port} (instance ${String(config.instanceId).slice(0, 8)}, v${String(config.version)})`)
     }
-    log('sw', `pi bridges on port(s) ${ports}`)
+    log('sw', `listeners on port(s) ${ports}`)
   }
   return found
 }
@@ -475,12 +398,11 @@ const approvals = new Map()
 let approvalSeq = 0
 
 /**
- * The tab developer tools work on: the followed tab of `session`, else the active tab.
- * @param {object} session - the session whose followed tab to prefer.
+ * The tab developer tools work on: the followed tab, else the active tab.
  * @returns {Promise<{tabId: number, url?: string, title?: string}|undefined>} the target.
  */
-async function devtoolsTarget(session) {
-  let tabId = session.followed
+async function devtoolsTarget() {
+  let tabId = memory.followed
   if (tabId === null || tabId === undefined) {
     const active = await chrome.tabs.query({ active: true, currentWindow: false })
     tabId = active.length > 0 ? active[0].id : undefined
@@ -491,15 +413,12 @@ async function devtoolsTarget(session) {
 }
 
 // devtools.js asks for a fallback tab only when the call carried no `tab` argument.
-// The layer is built once, so it resolves through this pointer: callDevTools names
-// the session that is in flight, and an in-flight-less resolve (the panel's capture
-// button) means "whichever pi the user is looking at".
-let devtoolsSession = null
-
+// There is one followed tab for the whole browser, so there is nothing to resolve
+// per pi: the layer always means that tab, whoever followed it.
 const devtools = createDevToolsLayer({
   debuggerApi: typeof chrome.debugger === 'undefined' ? undefined : chrome.debugger,
   log,
-  resolveTab: () => devtoolsTarget(devtoolsSession ?? primarySession()),
+  resolveTab: () => devtoolsTarget(),
   onStateChange: (state) => {
     if (state.attached) return
     if (state.error !== undefined) log('devtools', state.error, 'warn')
@@ -599,8 +518,7 @@ function decideApproval(id, approved) {
  * @param {object} args - tool arguments.
  * @returns {Promise<{text: string}>} the result text.
  */
-async function callDevTools(name, args, session) {
-  devtoolsSession = session ?? primarySession()
+async function callDevTools(name, args) {
   if (memory.controlEnabled !== true) {
     throw new ActionError('denied-by-user', 'page control is switched off in the pi Browser Assistant popup, so developer tools are blocked as well')
   }
@@ -630,20 +548,22 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message === null || typeof message !== 'object' || typeof message.piba !== 'string') return undefined
   const kind = message.piba
   if (kind === 'call') {
-    // The offscreen document stamps which bridge a call arrived on. Without that
-    // stamp (older harnesses, or a single pi) the call lands on the primary
-    // session, which is what a lone pi has always meant.
-    const session = touchSession(
-      typeof message.session === 'string' && message.session !== '' ? message.session : (typeof message.port === 'number' ? message.port : null),
-      message.instanceId ?? null,
-    )
-    if (typeof message.session === 'string' && message.session !== '') {
-      // The broker negotiated caps once for the whole link, and a session entry
-      // created by a call stamp has none of its own: inherit them so one pi's
-      // snapshots are not sized by the defaults.
-      session.caps = { ...sessionFor(typeof message.port === 'number' ? message.port : null, message.instanceId ?? null).caps }
+    // The offscreen document stamps which pi the call came from (the broker's
+    // session key, or the bridge port on a direct link) and the caps that pi
+    // advertised. The stamp is for attribution and for that pi's snapshot budget -
+    // never for scope: one followed tab, one set of pi-owned tabs, whoever asked.
+    const from = typeof message.session === 'string' && message.session !== ''
+      ? message.session
+      : (typeof message.port === 'number' ? message.port : null)
+    // A message that names no pi (a direct link, or a page that asked before the
+    // broker stamped anything) is answered with the caps of the pi that worked most
+    // recently, not with a fresh unnamed connection.
+    const caller = from === null ? currentConnection() : noteCall(from, message.instanceId ?? null)
+    // Caps arrive with the call, so two pi never size each other's snapshots.
+    if (message.caps !== null && typeof message.caps === 'object') {
+      caller.caps = { ...caller.caps, ...message.caps }
     }
-    handleCall(message.name, message.args || {}, session).then((result) => {
+    handleCall(message.name, message.args || {}, caller).then((result) => {
       respond({ ok: true, result })
     }, (error) => {
       // A failing tool call is the most common thing a user wants explained, so
@@ -655,40 +575,43 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true
   }
   if (kind === 'keepalive') {
-    respond({ ok: true, followed: primarySession().followed })
+    respond({ ok: true, followed: memory.followed })
     return undefined
   }
   if (kind === 'transport') {
-    const session = sessionFor(message.port ?? null, message.instanceId ?? null)
-    const before = session.connected
-    session.connected = message.connected === true
-    session.lastError = message.error ?? null
-    if (message.caps) session.caps = { ...session.caps, ...message.caps }
-    session.seenAt = Date.now()
-    if (session.connected) memory.primary = session.key
-    if (before !== session.connected || message.error) {
-      log('sw', session.connected
-        ? `transport: connected to pi on port ${session.key}`
-        : `transport: port ${session.key} is not connected${message.error ? `: ${message.error}` : ''}`, session.connected ? 'info' : 'error')
-      log('sw', `linked pi sessions now: ${sessionList().filter((entry) => entry.connected).map((entry) => entry.key).join(', ') || 'none'}`)
+    const caller = connectionFor(message.port ?? null, message.instanceId ?? null)
+    const before = caller.connected
+    caller.connected = message.connected === true
+    caller.lastError = message.error ?? null
+    if (message.caps) caller.caps = { ...caller.caps, ...message.caps }
+    caller.seenAt = Date.now()
+    if (before !== caller.connected || message.error) {
+      log('sw', caller.connected
+        ? `transport: connected to pi on port ${caller.key}`
+        : `transport: port ${caller.key} is not connected${message.error ? `: ${message.error}` : ''}`, caller.connected ? 'info' : 'error')
+      log('sw', `linked pi links now: ${connectionList().filter((entry) => entry.connected).map((entry) => entry.key).join(', ') || 'none'}`)
     }
     void paintBadge()
     respond({ ok: true })
     return undefined
   }
-  if (kind === 'session.migrate') {
-    migrateSession(message.detail)
-    respond({ ok: true })
-    return undefined
-  }
   if (kind === 'sessions') {
-    noteBrokerRoster(message.detail)
+    notePiRoster(message.detail)
     void paintBadge()
     respond({ ok: true })
     return undefined
   }
-  if (kind === 'session.release') {
-    releaseSessionState(message.detail)
+  if (kind === 'pi.release-tabs') {
+    // Any pi may clear the whole set: the tabs were opened by pi, that is the only
+    // test that matters now (ADR-0002).
+    const ids = [...memory.opened]
+    for (const id of ids) void chrome.tabs.remove(id).catch(() => undefined)
+    memory.opened.clear()
+    if (memory.followed !== null && ids.includes(memory.followed)) memory.followed = null
+    memory.followedBy = null
+    log('sw', `pi released ${ids.length} tab(s) it opened`)
+    void persist()
+    void paintBadge()
     respond({ ok: true })
     return undefined
   }
@@ -720,9 +643,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     void persist()
     void persistCapture()
   }
-  for (const session of sessionList()) {
-    session.opened.delete(tabId)
-    if (session.followed === tabId) session.followed = null
+  memory.opened.delete(tabId)
+  if (memory.followed === tabId) {
+    memory.followed = null
+    memory.followedBy = null
   }
   memory.generations.delete(tabId)
 })
@@ -947,39 +871,40 @@ async function ensureTransport() {
 
 async function restore() {
   try {
-    const stored = await chrome.storage.session.get(['sessions', 'generations', 'captureTab'])
-    if (Array.isArray(stored.sessions)) {
-      for (const entry of stored.sessions) {
+    const stored = await chrome.storage.session.get(['connections', 'followed', 'followedBy', 'opened', 'generations', 'captureTab'])
+    if (Array.isArray(stored.connections)) {
+      for (const entry of stored.connections) {
         if (entry === null || typeof entry !== 'object') continue
         const key = String(entry.key ?? '')
-        // A session we already know about is live: its caps and connection state come from
-        // the extension side and must not be rolled back to a stored snapshot. ensureTransport()
-        // runs this on every watchdog alarm, and replacing a live session there used to empty
-        // its tool list and mark it disconnected. Only unseen keys are worker-restart survivors.
-        if (key === '' || memory.sessions.has(key)) continue
-        const session = newSession(key, typeof entry.port === 'number' ? entry.port : null, entry.instanceId ?? null)
-        session.connected = entry.connected === true
+        // A pi link we already know about is live: its caps and connection state come
+        // from the extension side and must not be rolled back to a stored snapshot.
+        // ensureTransport() runs this on every watchdog alarm, and replacing a live
+        // link there used to empty its tool list and mark it disconnected. Only
+        // unseen keys are worker-restart survivors.
+        if (key === '' || memory.connections.has(key)) continue
+        const caller = newConnection(key, typeof entry.port === 'number' ? entry.port : null, entry.instanceId ?? null)
+        caller.connected = entry.connected === true
         if (entry.caps !== null && typeof entry.caps === 'object') {
-          session.caps = { ...session.caps, ...entry.caps }
+          caller.caps = { ...caller.caps, ...entry.caps }
         }
-        session.lastError = entry.lastError ?? null
-        session.label = typeof entry.label === 'string' ? entry.label : null
-        session.seenAt = typeof entry.seenAt === 'number' ? entry.seenAt : 0
-        session.followed = typeof entry.followed === 'number' ? entry.followed : null
-        session.opened = new Set(Array.isArray(entry.opened) ? entry.opened : [])
-        memory.sessions.set(key, session)
+        caller.lastError = entry.lastError ?? null
+        caller.label = typeof entry.label === 'string' ? entry.label : null
+        caller.seenAt = typeof entry.seenAt === 'number' ? entry.seenAt : 0
+        memory.connections.set(key, caller)
       }
     }
-    if (typeof memory.primary === 'string' && !memory.sessions.has(memory.primary)) memory.primary = null
+    // The browser state is not tied to a pi link, so it comes back on its own.
+    if (typeof stored.followed === 'number') memory.followed = stored.followed
+    if (typeof stored.followedBy === 'string') memory.followedBy = stored.followedBy
+    if (Array.isArray(stored.opened)) memory.opened = new Set(stored.opened)
     if (typeof stored.captureTab === 'number') memory.captureTab = stored.captureTab
     if (stored.generations && typeof stored.generations === 'object') {
       memory.generations = new Map(Object.entries(stored.generations).map(([k, v]) => [Number(k), v]))
     }
-    const local = await chrome.storage.local.get(['controlEnabled', 'devtoolsEnabled', 'captureEnabled', 'primary'])
+    const local = await chrome.storage.local.get(['controlEnabled', 'devtoolsEnabled', 'captureEnabled'])
     memory.controlEnabled = local.controlEnabled !== false
     memory.devtoolsEnabled = local.devtoolsEnabled === true
     memory.captureEnabled = local.captureEnabled === true
-    if (typeof local.primary === 'string' && memory.sessions.has(local.primary)) memory.primary = local.primary
   } catch {
     /* first run */
   }
@@ -987,33 +912,27 @@ async function restore() {
 
 async function persist() {
   await chrome.storage.session.set({
-    sessions: sessionList().map((session) => ({
-      key: session.key,
-      port: session.port,
-      label: session.label ?? null,
-      instanceId: session.instanceId,
-      connected: session.connected,
-      lastError: session.lastError ?? null,
-      seenAt: session.seenAt,
+    connections: connectionList().map((caller) => ({
+      key: caller.key,
+      port: caller.port,
+      label: caller.label ?? null,
+      instanceId: caller.instanceId,
+      connected: caller.connected,
+      lastError: caller.lastError ?? null,
+      seenAt: caller.seenAt,
       caps: {
-        snapshotMaxChars: session.caps.snapshotMaxChars,
-        maxInteractiveItems: session.caps.maxInteractiveItems,
-        screenshot: session.caps.screenshot,
-        tools: session.caps.tools,
+        snapshotMaxChars: caller.caps.snapshotMaxChars,
+        maxInteractiveItems: caller.caps.maxInteractiveItems,
+        screenshot: caller.caps.screenshot,
+        tools: caller.caps.tools,
       },
-      followed: session.followed,
-      opened: [...session.opened],
     })),
+    followed: memory.followed,
+    followedBy: memory.followedBy,
+    opened: [...memory.opened],
     captureTab: memory.captureTab,
     generations: Object.fromEntries(memory.generations),
   })
-  // Which session the panel should act on is a user-visible choice, so it lives in
-  // chrome.storage.local with the other switches.
-  try {
-    await chrome.storage.local.set({ primary: memory.primary ?? null })
-  } catch {
-    /* storage is best effort */
-  }
 }
 
 /**
@@ -1040,13 +959,14 @@ function generationOf(tabId) {
 }
 
 async function paintBadge() {
-  const linked = sessionList().filter((session) => session.connected)
+  const linked = connectionList().filter((caller) => caller.connected).length
+  const sharing = memory.piRoster?.sessions?.length ?? 0
   try {
-    await chrome.action.setBadgeText({ text: linked.length > 0 ? 'on' : '--' })
-    await chrome.action.setBadgeBackgroundColor({ color: linked.length > 0 ? '#2ea043' : '#6e7781' })
+    await chrome.action.setBadgeText({ text: linked > 0 ? 'on' : '--' })
+    await chrome.action.setBadgeBackgroundColor({ color: linked > 0 ? '#2ea043' : '#6e7781' })
     await chrome.action.setTitle({
-      title: linked.length > 0
-        ? `pi Browser Assistant: linked to ${linked.length} pi session${linked.length === 1 ? '' : 's'} on port${linked.length === 1 ? '' : 's'} ${linked.map((session) => session.key).join(', ')}${primarySession().followed !== null ? ` (following tab ${primarySession().followed})` : ''}`
+      title: linked > 0
+        ? `pi Browser Assistant: ${sharing > 0 ? `${sharing} pi session${sharing === 1 ? '' : 's'}` : 'pi'} driving one browser${memory.followed !== null ? ` (following tab ${memory.followed}${memory.followedBy ? ` by ${memory.followedBy}` : ''})` : ''}`
         : 'pi Browser Assistant: not linked to pi (start pi, then reload this page)',
     })
   } catch {
@@ -1072,29 +992,31 @@ function normaliseError(error) {
   return { code: 'internal', message }
 }
 
-async function handleCall(name, args, session) {
-  const mine = session ?? primarySession()
-  if (DEVTOOLS_TOOLS.has(name)) return await callDevTools(name, args, mine)
+// `caller` is the connection the call arrived on: it decides whose caps apply and
+// who gets named in the log. It never selects a browser state - there is one
+// followed tab and one set of pi-owned tabs for the whole browser (ADR-0002).
+async function handleCall(name, args, caller) {
+  if (DEVTOOLS_TOOLS.has(name)) return await callDevTools(name, args)
   switch (name) {
-    case 'browser_snapshot': return await callSnapshot(args, mine)
-    case 'browser_get_text': return await callPage(args, 'get_text', mine)
-    case 'browser_navigate': return await callNavigate(args, mine)
-    case 'browser_reload': return await callHistory(args, 'reload', mine)
-    case 'browser_back': return await callHistory(args, 'back', mine)
-    case 'browser_forward': return await callHistory(args, 'forward', mine)
-    case 'browser_open_tab': return await openTab(args, mine)
-    case 'browser_list_tabs': return await listTabs(mine)
-    case 'browser_follow_tab': return await followTab(args, mine)
-    case 'browser_close_tab': return await closeTab(args, mine)
-    case 'browser_release_tabs': return await releaseTabs(mine)
-    case 'browser_click': return await callPage(args, 'click', mine)
-    case 'browser_type': return await callPage(args, 'type', mine)
-    case 'browser_press': return await callPage(args, 'press', mine)
-    case 'browser_scroll': return await callPage(args, 'scroll', mine)
-    case 'browser_wait': return await callPage(args, 'wait', mine)
-    case 'browser_screenshot': return await screenshot(args, mine)
-    case 'browser_eval': return await evalInPage(args, mine)
-    case 'browser_ping': return { text: await pingAll(mine) }
+    case 'browser_snapshot': return await callSnapshot(args, caller)
+    case 'browser_get_text': return await callPage(args, 'get_text', caller)
+    case 'browser_navigate': return await callNavigate(args, caller)
+    case 'browser_reload': return await callHistory(args, 'reload', caller)
+    case 'browser_back': return await callHistory(args, 'back', caller)
+    case 'browser_forward': return await callHistory(args, 'forward', caller)
+    case 'browser_open_tab': return await openTab(args, caller)
+    case 'browser_list_tabs': return await listTabs(caller)
+    case 'browser_follow_tab': return await followTab(args, caller)
+    case 'browser_close_tab': return await closeTab(args, caller)
+    case 'browser_release_tabs': return await releaseTabs()
+    case 'browser_click': return await callPage(args, 'click', caller)
+    case 'browser_type': return await callPage(args, 'type', caller)
+    case 'browser_press': return await callPage(args, 'press', caller)
+    case 'browser_scroll': return await callPage(args, 'scroll', caller)
+    case 'browser_wait': return await callPage(args, 'wait', caller)
+    case 'browser_screenshot': return await screenshot(args, caller)
+    case 'browser_eval': return await evalInPage(args, caller)
+    case 'browser_ping': return { text: await pingAll(caller) }
     case 'browser_watch_network': {
       if (memory.devtoolsEnabled !== true) {
         const approved = await requestApproval('browser_watch_network', args)
@@ -1114,42 +1036,47 @@ async function requireControl() {
   }
 }
 
-async function targetTab(args, session) {
-  const mine = session ?? primarySession()
-  const tabId = typeof args.tab === 'number' ? args.tab : mine.followed
+// One followed tab for the whole browser: a call without `tab` means whichever tab
+// the last follow left behind, whoever left it.
+async function targetTab(args) {
+  const tabId = typeof args.tab === 'number' ? args.tab : memory.followed
   if (tabId === null || tabId === undefined) {
     const active = await chrome.tabs.query({ active: true, currentWindow: false })
     const fallback = active.find((tab) => tab.url && /^https?:/.test(tab.url))
     if (fallback === undefined) {
       throw new ActionError('no-controlled-tab', 'no tab is followed and no http(s) tab is active. Open a page, or run browser_open_tab / browser_follow_tab first.')
     }
-    mine.followed = fallback.id
+    memory.followed = fallback.id
+    memory.followedBy = 'the active tab'
     await persist()
     return fallback
   }
   try {
     const tab = await chrome.tabs.get(tabId)
-    if (mine.followed === null || mine.followed === tabId) {
-      mine.followed = tabId
+    if (memory.followed === null || memory.followed === tabId) {
+      memory.followed = tabId
       await persist()
     }
     return tab
   } catch {
     memory.generations.delete(tabId)
-    if (mine.followed === tabId) mine.followed = null
+    if (memory.followed === tabId) {
+      memory.followed = null
+      memory.followedBy = null
+    }
     throw new ActionError('no-controlled-tab', `tab ${tabId} no longer exists. Call browser_list_tabs, then browser_follow_tab or browser_open_tab.`)
   }
 }
 
-function pageArgs(extra, session) {
-  const caps = (session ?? primarySession()).caps
+function pageArgs(extra, caller) {
+  const caps = (caller ?? currentConnection()).caps
   return {
     ...extra,
     maxChars: numberOr(extra.maxChars, caps.snapshotMaxChars, 500, 120000),
     maxItems: numberOr(extra.maxItems, caps.maxInteractiveItems, 5, 400),
-    // The content script keeps a delta baseline per view, so two pi sessions
-    // reading the same tab do not each inherit the other's element numbering.
-    viewKey: (session ?? primarySession()).key,
+    // The content script keeps a delta baseline per view, so two pi reading the same
+    // tab do not each inherit the other's element numbering: the view is the caller.
+    viewKey: (caller ?? currentConnection()).key,
   }
 }
 
@@ -1195,12 +1122,12 @@ async function injectContent(tabId) {
   }
 }
 
-async function callSnapshot(args, session) {
+async function callSnapshot(args, caller) {
   await requireControl()
-  const tab = await targetTab(args, session)
+  const tab = await targetTab(args)
   const generation = generationOf(tab.id)
   const frames = await framesOf(tab.id)
-  const budget = pageArgs(args, session)
+  const budget = pageArgs(args, caller)
   const sections = []
   let frameNote = null
   for (let position = 0; position < frames.length; position += 1) {
@@ -1233,14 +1160,14 @@ async function callSnapshot(args, session) {
   return { text }
 }
 
-async function callPage(args, action, session) {
+async function callPage(args, action, caller) {
   await requireControl()
-  const tab = await targetTab(args, session)
+  const tab = await targetTab(args)
   const generation = generationOf(tab.id)
   const position = args.index !== undefined ? frameIndexOf(args.index) : 0
   const frames = await framesOf(tab.id)
   const frame = frames[position] ?? frames[0]
-  const frameArgs = { ...pageArgs(args, session), generation, frameId: frame.frameId, base: frameBase(position) }
+  const frameArgs = { ...pageArgs(args, caller), generation, frameId: frame.frameId, base: frameBase(position) }
   if (action !== 'snapshot' && position > 0) frameArgs.maxChars = Math.min(frameArgs.maxChars, 3000)
   try {
     const result = await sendToFrame(tab.id, frame.frameId, action, frameArgs)
@@ -1288,39 +1215,39 @@ async function waitComplete(tabId, timeoutMs = 15000) {
   return await chrome.tabs.get(tabId)
 }
 
-async function callNavigate(args, session) {
+async function callNavigate(args, caller) {
   await requireControl()
-  const tab = await targetTab(args, session)
+  const tab = await targetTab(args)
   const url = httpUrl(args.url)
   bumpGeneration(tab.id)
   const updated = await chrome.tabs.update(tab.id, { url })
   await waitComplete(updated.id)
-  const snapshot = await callSnapshot({ ...args, tab: tab.id, delta: false }, session)
+  const snapshot = await callSnapshot({ ...args, tab: tab.id, delta: false }, caller)
   return { text: `Navigated tab ${tab.id} to ${url}\n\n${snapshot.text}` }
 }
 
-async function callHistory(args, direction, session) {
+async function callHistory(args, direction, caller) {
   await requireControl()
-  const tab = await targetTab(args, session)
+  const tab = await targetTab(args)
   bumpGeneration(tab.id)
   if (direction === 'reload') await chrome.tabs.reload(tab.id)
   else if (direction === 'back') await chrome.tabs.goBack(tab.id)
   else await chrome.tabs.goForward(tab.id)
   await waitComplete(tab.id)
-  const snapshot = await callSnapshot({ ...args, tab: tab.id, delta: false }, session)
+  const snapshot = await callSnapshot({ ...args, tab: tab.id, delta: false }, caller)
   const where = direction === 'reload' ? 'Reloaded' : direction === 'back' ? 'Went back' : 'Went forward'
   return { text: `${where} tab ${tab.id} (now ${tab.url || 'unknown url'}).\n\n${snapshot.text}` }
 }
 
-async function openTab(args, session) {
+async function openTab(args, caller) {
   await requireControl()
-  const mine = session ?? primarySession()
   const url = httpUrl(args.url)
   const active = args.active !== false
   const tab = await chrome.tabs.create({ url, active })
-  if (tab.id !== undefined) mine.opened.add(tab.id)
+  if (tab.id !== undefined) memory.opened.add(tab.id)
   if (active) {
-    mine.followed = tab.id
+    memory.followed = tab.id
+    memory.followedBy = nameOf(caller ?? currentConnection())
     await persist()
   }
   await waitComplete(tab.id)
@@ -1331,62 +1258,71 @@ async function openTab(args, session) {
   }
 }
 
-async function listTabs(session) {
-  const mine = session ?? primarySession()
+async function listTabs(caller) {
   const tabs = await chrome.tabs.query({})
   const lines = []
   for (const tab of tabs) {
     if (tab.url === undefined) continue
     const marks = []
-    if (mine.followed === tab.id) marks.push('followed')
-    if (mine.opened.has(tab.id)) marks.push('opened-by-pi')
-    for (const other of sessionList()) {
-      if (other.key !== mine.key && (other.followed === tab.id || other.opened.has(tab.id))) {
-        marks.push(`${other.opened.has(tab.id) ? 'opened-by-pi' : 'followed'} on pi ${other.key}`)
-      }
-    }
+    if (memory.followed === tab.id) marks.push('followed')
+    if (memory.opened.has(tab.id)) marks.push('opened-by-pi')
     if (tab.active) marks.push('active')
     lines.push(`[${tab.id}] ${tab.status === 'complete' ? '' : '(...) '}${(tab.title || '(no title)').slice(0, 80)}\n      ${tab.url}${marks.length > 0 ? `  << ${marks.join(', ')}` : ''}`)
   }
   if (lines.length === 0) return { text: 'No readable tabs.' }
-  const peers = sessionList().filter((other) => other.key !== mine.key && other.connected)
+  // One set of pi-owned tabs for the whole browser, so a tab another pi opened is
+  // marked the same way as one this pi opened - and browser_release_tabs clears all
+  // of them, not just the caller's (ADR-0002).
+  const others = connectionList().filter((entry) => entry.connected && entry.key !== (caller ?? currentConnection()).key)
   return {
-    text: `${tabs.length} tab(s). Follow a tab with browser_follow_tab {"tab": id}, then drive it.${peers.length > 0 ? `\nOther pi sessions are linked too (port${peers.length === 1 ? '' : 's'} ${peers.map((other) => other.key).join(', ')}): a tab they opened is marked, and browser_release_tabs only closes yours.` : ''}\n\n${lines.join('\n')}`,
-    json: { tabs: tabs.map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, followed: mine.followed === tab.id, openedByOtherPi: sessionList().some((other) => other.key !== mine.key && other.opened.has(tab.id)) })) },
+    text: `${tabs.length} tab(s). Follow a tab with browser_follow_tab {"tab": id}, then drive it.${others.length > 0 ? `\n${others.length} other pi is/are driving this same browser: one followed tab (currently ${memory.followed === null ? 'none' : memory.followed}${memory.followedBy ? `, followed by ${memory.followedBy}` : ''}), and browser_release_tabs clears every tab pi opened.` : ''}\n\n${lines.join('\n')}`,
+    json: { tabs: tabs.map((tab) => ({ id: tab.id, url: tab.url, title: tab.title, followed: memory.followed === tab.id, openedByPi: memory.opened.has(tab.id) })) },
   }
 }
 
-async function followTab(args, session) {
-  const mine = session ?? primarySession()
+async function followTab(args, caller) {
   const tabId = typeof args.tab === 'number' ? args.tab : null
   if (tabId === null) throw new ActionError('bad-args', 'browser_follow_tab needs a tab id from browser_list_tabs')
   const tab = await chrome.tabs.get(tabId)
-  mine.followed = tabId
+  const who = nameOf(caller ?? currentConnection())
+  const previousBy = memory.followedBy
+  const previous = memory.followed
+  memory.followed = tabId
+  memory.followedBy = who
   await persist()
   await paintBadge()
   if (args.activate !== false) await chrome.tabs.update(tabId, { active: true })
-  return { text: `Now following tab ${tabId}: ${tab.url || '(no url)'}` }
+  // One followed tab, so a follow is a claim the other pi can see after the fact:
+  // say who took it, in the answer and in the log the user can read.
+  const taken = previous !== null && previous !== tabId
+    ? ` This was tab ${previous}${previousBy && previousBy !== who ? `, which ${previousBy} had followed` : ''}; every pi on this browser now shares tab ${tabId}.`
+    : ''
+  log('sw', `${who} followed tab ${tabId}${taken}`)
+  return { text: `Now following tab ${tabId}: ${tab.url || '(no url)'}.${taken}` }
 }
 
-async function closeTab(args, session) {
-  const mine = session ?? primarySession()
+async function closeTab(args, caller) {
   const tabId = typeof args.tab === 'number' ? args.tab : null
   if (tabId === null) throw new ActionError('bad-args', 'browser_close_tab needs a tab id')
-  const owned = mine.opened.has(tabId)
-  const other = sessionList().find((entry) => entry.key !== mine.key && entry.opened.has(tabId))
-  if (!owned && other !== undefined) {
-    throw new ActionError('denied-by-user', `tab ${tabId} was opened by the pi session on port ${other.key}, not by you. browser_release_tabs closes only your own tabs, and closing another pi's tab out from under it would break its work. Ask that session, or ask the user to close it in the browser.`)
+  // One set of pi-owned tabs for the whole browser: pi may close any tab pi opened,
+  // whichever pi opened it, because it is still pi's own mess. What stays off-limits
+  // is the human's tab (ADR-0002).
+  if (!memory.opened.has(tabId)) {
+    throw new ActionError('denied-by-user', `tab ${tabId} is not a tab pi opened, so pi will not close it - that is the user's tab. browser_release_tabs closes every tab pi opened; the user closes their own tab in the browser.`)
   }
   await chrome.tabs.remove(tabId)
-  mine.opened.delete(tabId)
-  if (mine.followed === tabId) mine.followed = null
+  memory.opened.delete(tabId)
+  if (memory.followed === tabId) {
+    memory.followed = null
+    memory.followedBy = null
+  }
   await persist()
+  log('sw', `${nameOf(caller ?? currentConnection())} closed tab ${tabId}, which pi had opened`)
   return { text: `Closed tab ${tabId}.` }
 }
 
-async function releaseTabs(session) {
-  const mine = session ?? primarySession()
-  const ids = [...mine.opened]
+async function releaseTabs() {
+  const ids = [...memory.opened]
   let closed = 0
   for (const id of ids) {
     try {
@@ -1396,23 +1332,28 @@ async function releaseTabs(session) {
       /* already gone */
     }
   }
-  mine.opened.clear()
-  if (mine.followed !== null && ids.includes(mine.followed)) mine.followed = null
+  memory.opened.clear()
+  if (memory.followed !== null && ids.includes(memory.followed)) {
+    memory.followed = null
+    memory.followedBy = null
+  }
   await persist()
+  await paintBadge()
   return { text: `Closed ${closed} tab(s) that pi opened.` }
 }
 
-async function pingAll(session) {
-  const tab = await targetTab({}, session ?? primarySession())
+async function pingAll(caller) {
+  const tab = await targetTab({})
   const result = await sendToFrame(tab.id, 0, 'ping', { generation: generationOf(tab.id) })
   return `tab ${tab.id} alive: ${result.url}`
 }
 
-async function screenshot(args, session) {
+async function screenshot(args, caller) {
   await requireControl()
-  const mine = session ?? primarySession()
-  const tab = await targetTab(args, mine)
-  if (mine.caps.screenshot !== true) throw new ActionError('internal', 'screenshots are not enabled by the bridge')
+  const tab = await targetTab(args)
+  // The caller's caps, not the browser's: whether screenshots are allowed is what
+  // that pi advertised, and one pi must not inherit another pi's permission.
+  if ((caller ?? currentConnection()).caps.screenshot !== true) throw new ActionError('internal', 'screenshots are not enabled by the bridge')
   if (devtools.hasSession(tab.id)) {
     // The debugger photographs a background tab without touching the window, so
     // a screenshot never moves the human's tab.
@@ -1461,9 +1402,9 @@ async function screenshot(args, session) {
  * @param {object} args - tool arguments.
  * @returns {Promise<{text: string}>} the value the expression produced.
  */
-async function evalInPage(args, session) {
+async function evalInPage(args, caller) {
   await requireControl()
-  const tab = await targetTab(args, session ?? primarySession())
+  const tab = await targetTab(args)
   const expression = String(args.expression ?? '')
   if (expression.length === 0) throw new ActionError('bad-args', 'browser_eval needs an expression')
   const frameId = args.index !== undefined ? (await framesOf(tab.id))[frameIndexOf(args.index)]?.frameId ?? 0 : 0
@@ -1540,39 +1481,30 @@ function formatEval(text, where, args) {
 // -------------------------------------------------------------------- popup
 
 function handlePopup(action, value, respond) {
-  const mine = primarySession()
   if (action === 'status') {
+    const caller = currentConnection()
+    const roster = Array.isArray(memory.piRoster?.sessions) ? memory.piRoster.sessions : []
     respond({
       // Both pages gate on this key (`popup.js:29`, `panel.js:230`): a reply without it
       // is rendered as "the extension worker did not answer" even though the worker
       // answered in full. That is exactly how the whole panel once went red while the
       // badge stayed green and pi's tools worked.
       ok: true,
-      // What the piba broker last broadcast: which pi sessions share this link.
-      broker: memory.brokerRoster,
-      // The fields below mirror the primary session, which is what a single pi (the
-      // common case) always is. `sessions` lists every pi this browser serves.
+      // What the piba broker last broadcast: which pi sessions share this browser.
+      broker: memory.piRoster,
+      // One browser state for every pi (ADR-0002): the panel shows the followed tab
+      // and the pi-owned tabs as facts about Chrome, not per pi.
       connected: anyConnected(),
-      port: mine.port,
-      instanceId: mine.instanceId,
-      lastError: mine.lastError ?? memory.lastError,
-      followed: mine.followed,
-      opened: [...mine.opened],
-      sessions: sessionList().map((session) => ({
-        key: session.key,
-        port: session.port,
-        label: session.label ?? null,
-        instanceId: session.instanceId,
-        connected: session.connected,
-        lastError: session.lastError,
-        followed: session.followed,
-        opened: [...session.opened],
-        primary: session.key === memory.primary,
-      })),
+      piCount: roster.length,
+      piSessions: roster.map((entry) => (typeof entry.label === 'string' && entry.label !== '' ? entry.label : String(entry.key ?? '').slice(0, 8))),
+      followed: memory.followed,
+      followedBy: memory.followedBy,
+      opened: [...memory.opened],
+      lastError: memory.lastError ?? caller.lastError ?? null,
       controlEnabled: memory.controlEnabled !== false,
       devtoolsEnabled: memory.devtoolsEnabled === true,
       devtools: devtools.state(),
-      tools: Array.isArray(mine.caps.tools) ? mine.caps.tools : [],
+      tools: Array.isArray(caller.caps.tools) ? caller.caps.tools : [],
       captureEnabled: memory.captureEnabled === true,
       captureTab: memory.captureTab,
       approvals: pendingApprovals(),
@@ -1580,22 +1512,13 @@ function handlePopup(action, value, respond) {
     })
     return undefined
   }
-  if (action === 'primary') {
-    // Let the user point the panel (and the DevTools page, whose panel has no
-    // bridge of its own) at one particular pi session.
-    const wanted = String(value ?? '')
-    if (!memory.sessions.has(wanted)) return respond({ ok: false, error: `no pi session on ${wanted}` })
-    memory.primary = wanted
-    persist().then(() => paintBadge()).catch(() => {})
-    respond({ ok: true, primary: wanted })
-    return undefined
-  }
   if (action === 'follow') {
     // The side panel has no inspected page, so the caller may name the tab. From
     // DevTools the inspected tab is the obvious one and arrives in `value`.
     const wanted = typeof value === 'number' ? value : null
     if (wanted !== null) {
-      mine.followed = wanted
+      memory.followed = wanted
+      memory.followedBy = 'the user, from the panel'
       persist().then(() => paintBadge()).catch(() => {})
       respond({ ok: true, followed: wanted })
       return undefined
@@ -1603,7 +1526,8 @@ function handlePopup(action, value, respond) {
     chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
       const tab = tabs[0]
       if (tab === undefined || tab.id === undefined) return respond({ ok: false, error: 'no active tab' })
-      mine.followed = tab.id
+      memory.followed = tab.id
+      memory.followedBy = 'the user, from the panel'
       await persist()
       await paintBadge()
       respond({ ok: true, followed: tab.id })
@@ -1611,7 +1535,8 @@ function handlePopup(action, value, respond) {
     return true
   }
   if (action === 'unfollow') {
-    mine.followed = null
+    memory.followed = null
+    memory.followedBy = null
     persist().then(() => paintBadge()).catch(() => {})
     respond({ ok: true })
     return undefined
@@ -1630,8 +1555,8 @@ function handlePopup(action, value, respond) {
           url: tab.url ?? '',
           title: tab.title ?? '',
           active: tab.active === true,
-          followed: mine.followed === tab.id,
-          opened: mine.opened.has(tab.id),
+          followed: memory.followed === tab.id,
+          opened: memory.opened.has(tab.id),
           windowId: tab.windowId,
         }))
       respond({ ok: true, tabs })
@@ -1639,7 +1564,7 @@ function handlePopup(action, value, respond) {
     return true
   }
   if (action === 'close-tabs') {
-    releaseTabs(mine).then((result) => respond({ ok: true, text: result.text }), (error) => respond({ ok: false, error: normaliseError(error) }))
+    releaseTabs().then((result) => respond({ ok: true, text: result.text }), (error) => respond({ ok: false, error: normaliseError(error) }))
     return true
   }
   if (action === 'set-capture') {

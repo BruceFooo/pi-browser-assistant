@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { pickFreePort } from './free-port.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
@@ -159,12 +160,17 @@ function pageReply(tabId, frameId, action, args) {
 
 rmSync(join(root, '.tmp-shared'), { recursive: true, force: true })
 mkdirSync(join(root, '.tmp-shared', 'data'), { recursive: true })
+const bridgePort = await pickFreePort(57_770)
+const sessionPort = await pickFreePort(bridgePort + 1)
+// BROKER_PORT is read once, when protocol.ts is first imported, so a harness that
+// wants a throwaway broker has to name it before anything imports the pi side.
+process.env.PIWA_BROKER_PORT = String(sessionPort)
 const { PibaBroker } = await import(pathToFileURL(join(root, 'src', 'broker.ts')).href)
 const { SessionLink } = await import(pathToFileURL(join(root, 'src', 'session-link.ts')).href)
 
 const broker = new PibaBroker(join(root, '.tmp-shared', 'data'), () => {}, {
-  bridgePorts: [57777],
-  sessionPort: 57778,
+  bridgePorts: [bridgePort],
+  sessionPort,
 })
 const brokerState = await broker.start()
 const token = readFileSync(join(root, '.tmp-shared', 'data', 'token'), 'utf8').trim()
@@ -186,11 +192,19 @@ check('two pi sessions share the one extension link',
   linkA.connected && linkB.connected,
   JSON.stringify({ a: linkA.status, b: linkB.status }))
 
-const both = await popup('status')
-check('the worker reports one link, to the broker port',
-  both?.link?.port === brokerState.bridgePort && both?.link?.connected === true,
-  JSON.stringify(both?.link))
+let both = await popup('status')
+check('the worker reports one browser state, linked',
+  both?.connected === true,
+  JSON.stringify(both ?? {}))
+// The roster travels broker -> extension as an event, so give it a moment to land.
+for (let attempt = 0; attempt < 30 && (both?.piCount ?? 0) < 2; attempt += 1) {
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  both = await popup('status')
+}
 check('the worker reports how many pi share the browser', both?.piCount === 2, JSON.stringify(both?.piCount))
+check('and the broker port the one link lives on',
+  both?.broker?.bridgePort === brokerState.bridgePort,
+  JSON.stringify(both?.broker))
 check('the worker no longer reports one browser state per pi session',
   both?.sessions === undefined && both?.primary === undefined,
   JSON.stringify(Object.keys(both ?? {})))
@@ -264,7 +278,7 @@ check('a delta baseline is kept per pi, never per browser',
 
 const beforeLeave = await popup('status')
 linkB.stop()
-const gone = await until(() => (await popup('status'))?.piCount === 1, 20)
+const gone = await until(() => broker.status.sessionCount === 1, 20)
 const afterLeave = await popup('status')
 check('a pi that leaves takes no browser state with it',
   gone && afterLeave?.followed === beforeLeave?.followed,
@@ -280,9 +294,11 @@ const foundByNewcomer = await linkC.call('browser_get_text', {})
 check('a fresh pi session inherits the browser, not an empty slate',
   /Beta page/.test(foundByNewcomer.text ?? ''), JSON.stringify(foundByNewcomer).slice(0, 140))
 const afterNewcomer = await popup('status')
+const newcomerOpened = await linkC.call('browser_open_tab', { url: 'https://pi-c.test/page', active: false })
+const listForNewcomer = await linkC.call('browser_list_tabs', {})
 check('the tab list marks pi tabs without naming which pi',
-  /opened-by-pi/.test((await linkC.call('browser_list_tabs', {})).text ?? ''),
-  JSON.stringify(afterNewcomer?.piCount))
+  /opened-by-pi/.test(listForNewcomer.text ?? '') && !/opened-by-pi on pi/.test(listForNewcomer.text ?? ''),
+  JSON.stringify({ piCount: afterNewcomer?.piCount, tab: newcomerOpened?.json, text: (listForNewcomer.text ?? '').slice(0, 300) }))
 
 // --------------------------------------------------- no broker, no browser
 
@@ -290,13 +306,20 @@ check('the tab list marks pi tabs without naming which pi',
 // mode this change removed (ADR-0001). Run it in a child process, because the
 // port choice is decided once per process.
 const orphan = spawnSync(process.execPath, ['--experimental-strip-types', '-e', `
+  import { createConnection } from 'node:net'
   import { BrowserBridge } from ${JSON.stringify(pathToFileURL(join(root, 'src', 'bridge.ts')).href)}
   const bridge = new BrowserBridge(${JSON.stringify(join(root, '.tmp-shared', 'orphan'))}, () => {})
   bridge.setSessionInfo({ key: 'orphan-session' })
-  const state = await bridge.start()
-  console.log(JSON.stringify({ port: state.port, listening: state.listening, connected: bridge.connected, lastError: state.lastError }))
+  const started = await bridge.start()
+  const state = bridge.status
+  const probe = await new Promise((resolve) => {
+    const socket = createConnection(Number(process.env.PIWA_ORPHAN_PORT), '127.0.0.1')
+    socket.on('connect', () => { socket.destroy(); resolve('something listens') })
+    socket.on('error', () => resolve('nothing listens'))
+  })
+  console.log(JSON.stringify({ probe, started, listening: state.listening, connected: bridge.connected, lastError: state.lastError, link: state.link }))
 `], {
-  env: { ...process.env, PIWA_BROKER_PORT: '59998', PIWA_BRIDGE_PORTS: '57777' },
+  env: { ...process.env, PIWA_BROKER_PORT: String(sessionPort + 100), PIWA_ORPHAN_PORT: String(bridgePort + 100) },
   encoding: 'utf8',
   timeout: 30_000,
 })
@@ -307,7 +330,7 @@ try {
   /* reported by the check below */
 }
 check('a pi with no broker binds no port of its own',
-  orphanInfo !== null && orphanInfo.listening === false && orphanInfo.port === null && orphanInfo.connected === false,
+  orphanInfo !== null && orphanInfo.probe === 'nothing listens' && orphanInfo.listening === undefined && orphanInfo.connected === false,
   JSON.stringify({ stdout: orphan.stdout, stderr: orphan.stderr, status: orphan.status, info: orphanInfo }))
 check('and says what to start',
   orphanInfo !== null && /broker/i.test(String(orphanInfo.lastError)) && /net start piba-broker|npm run broker/.test(String(orphanInfo.lastError)),

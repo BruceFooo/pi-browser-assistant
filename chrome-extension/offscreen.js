@@ -2,17 +2,16 @@
  * pi Browser Assistant - transport (offscreen document).
  *
  * MV3 service workers are killed after ~30s idle, which would drop a WebSocket.
- * This document is the only place that holds the sockets to pi. It does nothing
- * except: find pi on loopback, keep one socket per pi session alive, forward each
- * session's tool calls to the service worker (stamped with the port they arrived
- * on), and send the answer back on the same socket.
+ * This document is the only place that holds the socket to the piba broker. It does
+ * nothing except: find the broker on loopback, keep that one socket alive, forward
+ * every pi's tool calls to the service worker (stamped with the pi they came from),
+ * and send the answer back on the same socket.
  *
  * Several pi sessions can be live on this machine at once - a console window, a
- * second project, an RPC host such as a web UI. Each pi owns one loopback bridge
- * port, so the extension keeps one channel per port rather than one socket that
- * the newest pi steals. Chrome only allows one copy of the extension, so "one
- * socket per pi" is exactly the sharing the user wants: nobody loses their link,
- * and nobody has to press Reconnect when another session starts.
+ * second project, an RPC host such as a web UI. They all reach Chrome through the
+ * one broker, which holds the single extension link on their behalf. The stamp is
+ * not a scope: one followed tab and one set of pi-owned tabs serve every pi
+ * (ADR-0002); it only says whose snapshot budget and delta baseline a call uses.
  */
 
 // Same range the service worker probes; a harness may override it (see background.js).
@@ -69,8 +68,8 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
     return undefined
   }
   if (message.piba === 'transport.configs') {
-    // The service worker found several pi bridges at once (the common case when
-    // more than one pi session is open).
+    // The service worker found more than one loopback bridge (a stale pi that still
+    // binds its own port alongside the broker).
     const configs = Array.isArray(message.configs) ? message.configs : []
     respond({ ok: true, ports: adopt(configs, { fromWorker: true }) })
     return undefined
@@ -138,7 +137,7 @@ function adopt(configs, opts = {}) {
 }
 
 /**
- * One loopback WebSocket to one pi session's bridge.
+ * One loopback WebSocket to one bridge endpoint (normally the piba broker).
  */
 class Channel {
   /**
@@ -197,7 +196,7 @@ class Channel {
       const found = await this.discover()
       if (this.socketLive()) return
       if (found === null) {
-        this.report({ connected: false, error: `no pi bridge answering on port ${this.port}` })
+        this.report({ connected: false, error: `no piba broker answering on port ${this.port}` })
         this.scheduleReconnect()
         return
       }
@@ -336,13 +335,11 @@ class Channel {
         this.send({ t: 'pong' })
         return
       case 'event':
-        // Three events are bookkeeping rather than log lines: a pi session that
-        // changed its id must inherit the old key's followed tab and tab list, the
-        // broker's roster says how many pi share this one link, and a release means
-        // a pi stopped claiming tabs. Everything else stays a log line.
-        if (frame.type === 'session.migrate' || frame.type === 'sessions' || frame.type === 'session.release') {
+        // The broker's roster is bookkeeping rather than a log line: it says how many
+        // pi share this one link, which is what the badge and the panel show.
+        if (frame.type === 'sessions') {
           void chrome.runtime.sendMessage({
-            piba: frame.type,
+            piba: 'sessions',
             port: this.port,
             detail: frame.detail ?? '',
           }).catch(() => {})
@@ -360,8 +357,9 @@ class Channel {
   }
 
   /**
-   * Hand a tool call to the service worker, naming the session it came from so the
-   * worker answers the right pi (its followed tab, its snapshot budget, its tabs).
+   * Hand a tool call to the service worker, naming the pi it came from and the caps
+   * that pi advertised: the budget for its snapshots and its delta baseline. The
+   * stamp never selects browser state - there is one browser state for every pi.
    * @param {object} call - the `tool.call` frame.
    * @returns {Promise<void>} nothing.
    */
@@ -371,10 +369,12 @@ class Channel {
       const response = await chrome.runtime.sendMessage({
         piba: 'call',
         port: this.port,
-        // A piba broker stamps the pi session a call belongs to, because one socket
-        // now carries every pi session on the machine. Without the stamp (a pi that
-        // binds its own bridge port) the port alone identifies the session.
+        // The broker stamps which pi session a call belongs to, because one socket
+        // carries every pi on the machine. Without the stamp (a pi bound straight to
+        // this endpoint) the port alone identifies the caller.
         session: typeof call.s === 'string' ? call.s : null,
+        // Caps travel with the call, so two pi never size each other's snapshots.
+        caps: call.caps !== null && typeof call.caps === 'object' ? call.caps : null,
         instanceId: this.config === null ? null : this.config.instanceId,
         id: call.id,
         name: call.name,
@@ -491,8 +491,8 @@ async function probeNow() {
   if (byPort.size === 0) {
     for (const channel of channels.values()) channel.teardown()
     channels.clear()
-    report(null, { connected: false, error: `no pi bridge answering on ${BRIDGE_PORTS.join(', ')}. Start pi (it listens automatically), then press Reconnect here.` })
-    note('port probing found nothing - if pi is running, the fetch from here is being blocked (CORS / local network access)', 'error')
+    report(null, { connected: false, error: `no piba broker answering on ${BRIDGE_PORTS.join(', ')}. Start it with \`net start piba-broker\` (or \`npm run broker\`), then press Reconnect here.` })
+    note('port probing found nothing - if the broker is running, the fetch from here is being blocked (CORS / local network access)', 'error')
     return
   }
   const alive = []

@@ -16,11 +16,16 @@ const tmp = join(root, '.tmp-diag2')
 rmSync(tmp, { recursive: true, force: true })
 mkdirSync(tmp, { recursive: true })
 
+const { PibaBroker } = await import(pathToFileURL(join(root, 'src', 'broker.ts')).href)
 const { BrowserBridge } = await import(pathToFileURL(join(root, 'src', 'bridge.ts')).href)
 const events = []
+const broker = new PibaBroker(join(tmp, 'data'), (message) => events.push(`broker:${message}`))
+const brokerState = await broker.start()
 const bridge = new BrowserBridge(join(tmp, 'data'), (type, detail) => events.push(`${type}:${detail ?? ''}`))
-const state = await bridge.start()
-console.log(`bridge port ${state.port} tokenPath ${state.tokenPath}`)
+await bridge.start()
+// the extension finds the broker by probing; probe the same endpoint it finds
+const probePort = brokerState.bridgePort
+console.log(`broker on bridge port ${probePort}, session port ${brokerState.sessionPort}; bridge tokenPath ${bridge.status.tokenPath}`)
 
 const extDir = join(root, 'chrome-extension')
 const chrome = spawn(CHROME, [
@@ -68,6 +73,7 @@ try {
 } finally {
   chrome.kill()
   bridge.stop()
+  broker.stop()
   await sleep(400)
   if (log) console.log('chrome stderr:', log.slice(-600))
   process.exit(0)
@@ -113,7 +119,7 @@ async function probeSw(wsUrl) {
     const offscreen = await evaluate("typeof chrome.offscreen")
     const storage = await evaluate("typeof chrome.storage")
     const hosts = await evaluate("JSON.stringify(chrome.runtime.getManifest().host_permissions)")
-    const fetchProbe = await evaluate(`(async () => { try { const r = await fetch('http://127.0.0.1:${state.port}/piba/config'); return r.status + ' ' + (await r.text()).slice(0, 120) } catch (e) { return 'fetch failed: ' + String(e) } })()`)
+    const fetchProbe = await evaluate(`(async () => { try { const r = await fetch('http://127.0.0.1:${probePort}/piba/config'); return r.status + ' ' + (await r.text()).slice(0, 120) } catch (e) { return 'fetch failed: ' + String(e) } })()`)
     ws.close()
     return { id, name, offscreen, storage, hosts, fetchProbe, webSocketDebuggerUrl: wsUrl }
   } catch {
@@ -166,7 +172,7 @@ async function attachAndDrive(sw) {
   console.log('getContexts:', await evaluate("(async () => JSON.stringify(await chrome.runtime.getContexts({})))()"))
   console.log('storage.session:', await evaluate("(async () => JSON.stringify(await chrome.storage.session.get(null)))()"))
   console.log('storage.local:', await evaluate("(async () => JSON.stringify(await chrome.storage.local.get(null)))()"))
-  console.log('config probe:', await evaluate(`(async () => { try { const r = await fetch('http://127.0.0.1:${state.port}/piba/config'); return r.status + ' ' + (await r.text()).slice(0, 200) } catch (e) { return 'fetch failed: ' + String(e) } })()`))
+  console.log('config probe:', await evaluate(`(async () => { try { const r = await fetch('http://127.0.0.1:${probePort}/piba/config'); return r.status + ' ' + (await r.text()).slice(0, 200) } catch (e) { return 'fetch failed: ' + String(e) } })()`))
   console.log('createDocument probe:', await evaluate(`(async () => { try { await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['WEB_SOCKET'], reasonForOffscreen: 'diagnostic' }); return 'created' } catch (e) { return 'createDocument failed: ' + String(e && e.message) } })()`))
   for (let i = 0; i < 12; i += 1) {
     await sleep(1000)
@@ -182,6 +188,7 @@ async function attachAndDrive(sw) {
 } finally {
   chrome.kill()
   bridge.stop()
+  broker.stop()
   await sleep(400)
   if (log) console.log('chrome stderr:', log.slice(-600))
   process.exit(0)

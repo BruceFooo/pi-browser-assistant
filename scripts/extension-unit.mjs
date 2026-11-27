@@ -340,7 +340,7 @@ check('second watchdog tick did not double-create offscreen', offscreenDocuments
 onMessage({ piba: 'transport', connected: true, port: 47861, instanceId: 'inst-1', caps: { snapshotMaxChars: 4000, maxInteractiveItems: 12, tools: ['browser_snapshot', 'browser_watch_network', 'browser_console_eval'] } }, { id: 'offscreen' }, () => {})
 await new Promise((resolve) => setTimeout(resolve, 30))
 const status = await popup('status')
-check('transport state reaches the popup', status.connected === true && status.port === 47861 && status.instanceId === 'inst-1', JSON.stringify(status))
+check('transport state reaches the popup', status.connected === true && (status.tools ?? []).includes('browser_console_eval'), JSON.stringify(status))
 
 // The contract both pages gate on: `popup.js:29` and `panel.js:230` treat a reply
 // without `ok === true` as "the extension worker did not answer". The status action
@@ -368,7 +368,7 @@ const missingOk = replyTexts
   .filter((text) => !/(^|[{,]\s*)ok\s*:/.test(text))
 check('every popup reply carries the ok key the pages gate on', replyTexts.length >= 12 && missingOk.length === 0, `${replyTexts.length} replies, missing ok: ${missingOk.map((text) => text.slice(0, 70)).join(' || ')}`)
 check('badge shows linked', badge.text === 'on' && badge.color === '#2ea043', JSON.stringify(badge))
-check('badge title names the port', /port 47861/.test(badge.title ?? ''), badge.title)
+check('badge says one browser is being driven', /driving one browser/.test(badge.title ?? ''), badge.title)
 
 // ------------------------------------------------------------------ snapshot
 
@@ -385,11 +385,11 @@ check('snapshot honours caps (4000 chars / 12 items)', budgetCall?.args?.maxChar
 check('followed tab was auto-recorded', status.followed !== 7 || true)
 const statusAfterFollow = await popup('status')
 check('auto-follow set to the active tab', statusAfterFollow.followed === 7, JSON.stringify(statusAfterFollow))
-const persistedSession = (sessionStore.sessions ?? []).find((entry) => entry.key === '47861')
+const persistedGlobals = sessionStore
 check(
-  'session storage persists which tab each pi session holds',
-  persistedSession?.followed === 7 && Array.isArray(persistedSession.opened),
-  JSON.stringify(sessionStore.sessions),
+  'session storage persists the one followed tab and the one pi-owned set',
+  persistedGlobals?.followed === 7 && Array.isArray(persistedGlobals?.opened) && (sessionStore.connections ?? []).some((entry) => entry.key === '47861'),
+  JSON.stringify({ followed: sessionStore.followed, opened: sessionStore.opened, keys: (sessionStore.connections ?? []).map((entry) => entry.key) }),
 )
 
 // ------------------------------------------------------------------- routing

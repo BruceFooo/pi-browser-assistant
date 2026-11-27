@@ -1,7 +1,7 @@
 <service>
   <id>piba-broker</id>
   <name>pi Browser Assistant Broker</name>
-  <description>pi 浏览器助手的会话中转层：Chrome 扩展只保持一条连接（127.0.0.1 上的 47860-47867 里某一个），多个 pi 会话都拨 47870 的 /piba/session 共用这一条链路，切会话不再重连。紧急回退：net stop piba-broker; service\piba-broker.exe uninstall; 然后重启 pi 会话（没有中转层时它们会退回各自占一个端口）。</description>
+  <description>pi 浏览器助手的会话中转层：Chrome 扩展只保持一条连接（127.0.0.1 上的 47860-47867 里某一个），多个 pi 会话都拨 47870 的 /piba/session 共用这一条链路。中转层是必需品：没有它 pi 就没有浏览器可用。紧急回退：net stop piba-broker; service\piba-broker.exe uninstall; 这时 pi 的 browser_* 会报 no broker listening 并提示 net start piba-broker；服务恢复后 pi 与扩展都会自己重连，不需要重启 pi。</description>
   <executable>C:\node\aliases\default\node.exe</executable>
   <arguments>--experimental-strip-types src/broker.ts</arguments>
   <workingdirectory>C:\Users\fqq13\.pi\agent\extensions\pi-browser-assistant</workingdirectory>

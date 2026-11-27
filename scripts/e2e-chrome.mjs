@@ -65,11 +65,14 @@ const page = http.createServer((req, res) => {
 })
 await new Promise((resolve) => page.listen(PAGE_PORT, '127.0.0.1', resolve))
 
+const { PibaBroker } = await import(pathToFileURL(join(root, 'src', 'broker.ts')).href)
 const { BrowserBridge } = await import(pathToFileURL(join(root, 'src', 'bridge.ts')).href)
 const events = []
+const broker = new PibaBroker(join(tmp, 'data'), (message) => events.push(`broker:${message}`))
+const brokerState = await broker.start()
 const bridge = new BrowserBridge(join(tmp, 'data'), (type, detail) => events.push(`${type}:${detail ?? ''}`))
-const state = await bridge.start()
-check('bridge listening', state.listening, `port ${state.port}`)
+await bridge.start()
+check('pi linked to the broker', bridge.connected, `bridge endpoint ${brokerState.bridgePort}, session endpoint ${brokerState.sessionPort}`)
 
 const chromeArgs = [
   '--headless=new',
@@ -208,6 +211,7 @@ try {
 } finally {
   closed = true
   bridge.stop()
+  broker.stop()
   chrome.kill()
   page.close()
   await new Promise((resolve) => setTimeout(resolve, 500))

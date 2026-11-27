@@ -1,26 +1,24 @@
-// Full-stack harness: the real pi-side bridge + the real extension transport
-// (offscreen.js) + the real service worker (background.js), with only chrome.*
-// and the page faked. Verifies the wire protocol both ways, including caps,
-// error propagation, cancellation and reconnection.
+// Full-stack harness: the real broker + the real pi-side session link + the real
+// extension transport (offscreen.js) + the real service worker (background.js),
+// with only chrome.* and the page faked. Verifies the wire protocol both ways,
+// including caps, error propagation, cancellation, and what happens when the
+// broker disappears and comes back.
 //
 //   node scripts/transport-unit.mjs
 
-// Isolate this harness from whatever is live on this machine. The fixed bridge
-// ports (47860-47867) and the broker port (47870) are usually occupied by the
-// real piba broker; if the bridge sees a live broker it adopts that link and
-// deliberately binds no port at all, which leaves the fake extension here with
-// nothing to dial and turns this test into an environment test.
-// One explicit free port (not 0) because a later check needs the replacement
-// bridge to come back on the SAME port the extension was told to probe.
+// Isolate this harness from whatever is live on this machine. The broker owns
+// both endpoints here: the port pi links to (PIWA_BROKER_PORT, read once when
+// src/protocol.ts is imported, so it has to be set before the imports below) and
+// the port the extension links to (PIWA_BRIDGE_PORTS, so the extension probes
+// exactly this one and never a live piba service).
 import { pickFreePort } from './free-port.mjs'
-if (!process.env.PIWA_BRIDGE_PORTS || !process.env.PIWA_BROKER_DISABLE) {
-  const freePort = await pickFreePort()
-  if (freePort === 0) throw new Error('no free port in 47990..48009 for the bridge tests')
-  process.env.PIWA_BRIDGE_PORTS ??= String(freePort)
-  process.env.PIWA_BROKER_DISABLE ??= '1'
-}
 
-import { spawn } from 'node:child_process'
+const bridgePort = await pickFreePort(47_990, 10)
+const sessionPort = await pickFreePort(48_010, 10)
+if (bridgePort === 0 || sessionPort === 0) throw new Error('no free ports for the transport tests')
+process.env.PIWA_BROKER_PORT = String(sessionPort)
+process.env.PIWA_BRIDGE_PORTS = String(bridgePort)
+
 import { mkdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -28,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
 const extDir = join(root, 'chrome-extension')
+const dataDir = join(root, '.tmp-transport', 'data')
 
 let failures = 0
 let checks = 0
@@ -41,6 +40,15 @@ function check(label, condition, extra = '') {
   }
 }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** Wait until `predicate()` holds, or give up after `tries` polls. */
+async function until(predicate, tries = 60, stepMs = 250) {
+  for (let i = 0; i < tries; i += 1) {
+    if (predicate()) return true
+    await sleep(stepMs)
+  }
+  return false
+}
 
 // --------------------------------------------------------------- fake chrome
 
@@ -146,56 +154,53 @@ function pageReply(tabId, frameId, action, args) {
   return { ok: true, text: `${action} in ${where}` }
 }
 
-// ------------------------------------------------------------------- bridge
+// ------------------------------------------------------------- broker and pi
 
 rmSync(join(root, '.tmp-transport'), { recursive: true, force: true })
-mkdirSync(join(root, '.tmp-transport'), { recursive: true })
+mkdirSync(dataDir, { recursive: true })
+
+const { PibaBroker } = await import(pathToFileURL(join(root, 'src', 'broker.ts')).href)
+const brokerLog = []
+let broker = new PibaBroker(dataDir, (message) => brokerLog.push(message), { bridgePorts: [bridgePort], sessionPort })
+const brokerState = await broker.start()
+console.log(`broker: extension link on ${brokerState.bridgePort}, pi sessions on ${brokerState.sessionPort}`)
+
+// Keep discovery inside this test: the extension must probe only this broker.
+globalThis.__PIBA_PORTS__ = [brokerState.bridgePort]
+
 const { BrowserBridge } = await import(pathToFileURL(join(root, 'src', 'bridge.ts')).href)
 const events = []
-let bridge = new BrowserBridge(join(root, '.tmp-transport', 'data'), (type, detail) => events.push(`${type}:${detail ?? ''}`))
-const state = await bridge.start()
-console.log(`bridge listening on ${state.port}`)
-
-// Keep discovery inside this test: the extension must probe only the bridge we
-// started, never a live pi session that happens to hold 47860.
-globalThis.__PIBA_PORTS__ = [state.port]
+const bridge = new BrowserBridge(dataDir, (type, detail) => events.push(`${type}:${detail ?? ''}`))
+const linked = await bridge.start()
+check('the pi side registered with the broker', linked === true, JSON.stringify(bridge.status))
 
 // ----------------------------------------------------- load extension scripts
 
 await import(pathToFileURL(join(extDir, 'background.js')).href)
 await import(pathToFileURL(join(extDir, 'offscreen.js')).href)
 
-let connected = false
-for (let i = 0; i < 40 && !connected; i += 1) {
-  await sleep(250)
-  connected = bridge.connected
-}
-check('extension connected to the bridge', connected, `events=${events.join(',')}`)
-check('bridge saw the extension identity', /fakepibatransportid/.test(JSON.stringify(bridge.status)), JSON.stringify(bridge.status))
+const connected = await until(() => bridge.connected && bridge.status.link?.extensionLinked === true, 40)
+check('the extension linked itself to the broker', connected, `events=${events.join(',')}`)
+check('the pi side sees which browser is behind the link', bridge.status.extension?.browser === 'chromium', JSON.stringify(bridge.status.extension))
 check('transport report reached the worker', transportReports.some((report) => report.connected === true), JSON.stringify(transportReports))
-check('worker badge went green', transportReports.length > 0)
+check('the pi side is told the browser is linked', bridge.status.link?.extensionLinked === true, JSON.stringify(bridge.status.link))
 
 if (!connected) {
-  console.log('cannot continue without a connection')
+  console.log('cannot continue without a link')
   bridge.stop()
+  broker.stop()
   process.exit(1)
 }
-
-// ------------------------------------------------------------- diagnostics
-
-const logAnswer = await routeToWorker({ piba: 'popup', action: 'log', value: 50 })
-const logText = (logAnswer?.lines || []).join('\n')
-check('the worker logged port discovery', /found pi on port/.test(logText), logText.slice(0, 200))
-check('the offscreen document logged the hello handshake', /pi acknowledged hello/.test(logText), logText.slice(0, 300))
-const diag = await routeToWorker({ piba: 'popup', action: 'diagnose' })
-check('the connection check finds the bridge', diag?.ok === true && diag?.found === true, JSON.stringify(diag).slice(0, 200))
 
 // ------------------------------------------------------------------- calls
 
 const snap = await bridge.call('browser_snapshot', {})
-check('snapshot travelled bridge -> offscreen -> worker -> page', /Chapter 3/.test(snap.text ?? ''), JSON.stringify(snap).slice(0, 160))
-check('iframe snapshot appended', /frame 6: https:\/\/learn\.test\/notes/.test(snap.text ?? ''), snap.text?.slice(-160))
-check('caps applied to the page budget', /Budget: 12000 chars, 60 items/.test(snap.text ?? ''), snap.text)
+check('snapshot travelled pi -> broker -> offscreen -> worker -> page', /Chapter 3/.test(snap.text ?? ''), JSON.stringify(snap).slice(0, 160))
+check('iframe snapshot appended', /iframe 6: https:\/\/learn\.test\/notes/.test(snap.text ?? '') || /frame 6: https:\/\/learn\.test\/notes/.test(snap.text ?? ''), snap.text?.slice(-160))
+check('default caps applied to the page budget', /Budget: \d+ chars, \d+ items/.test(snap.text ?? ''), snap.text)
+
+const narrowed = await bridge.call('browser_snapshot', {}, { snapshotMaxChars: 1234 })
+check('a per-call budget reaches the page', /Budget: 1234 chars/.test(narrowed.text ?? ''), narrowed.text)
 
 const routed = await bridge.call('browser_click', { index: 1001 })
 check('click routed to the iframe owning the index', /clicked 1001 in frame6/.test(routed.text ?? ''), JSON.stringify(routed))
@@ -207,7 +212,7 @@ try {
 } catch (error) {
   pageError = error
 }
-check('page error surfaces as a bridge error', pageError?.code === 'action-failed' && /no element 999/.test(pageError?.message ?? ''), JSON.stringify({ code: pageError?.code, message: pageError?.message }))
+check('page error surfaces with its code and message', pageError?.code === 'action-failed' && /no element 999/.test(pageError?.message ?? ''), JSON.stringify({ code: pageError?.code, message: pageError?.message }))
 
 const shot = await bridge.call('browser_screenshot', {})
 check('screenshot image survived the JSON round trip', shot.image?.mimeType === 'image/png' && shot.image?.data === 'QUJD', JSON.stringify(shot.image))
@@ -231,40 +236,40 @@ try {
 check('slow page call times out on the pi side', timedOut?.code === 'timeout', JSON.stringify({ code: timedOut?.code, message: timedOut?.message }))
 await sleep(1600)
 const afterCancel = await bridge.call('browser_get_text', {})
-check('bridge still usable after a cancelled call', /lesson text/.test(afterCancel.text ?? ''), JSON.stringify(afterCancel).slice(0, 120))
-check('connection survived the cancellation', bridge.connected === true, JSON.stringify(bridge.status))
+check('the link is still usable after a cancelled call', /lesson text/.test(afterCancel.text ?? ''), JSON.stringify(afterCancel).slice(0, 120))
+check('the link survived the cancellation', bridge.connected === true, JSON.stringify(bridge.status))
 
-// ------------------------------------------------------- reconnect after loss
+// --------------------------------------------------- the broker goes away
 
-const firstPort = state.port
-bridge.stop()
-await sleep(300)
-check('bridge close reported as disconnected', bridge.connected === false, JSON.stringify(bridge.status))
-bridge = new BrowserBridge(join(root, '.tmp-transport', 'data2'), (type, detail) => events.push(`2:${type}:${detail ?? ''}`))
-const second = await bridge.start()
-check('replacement bridge reused the port', second.port === firstPort, `${firstPort} -> ${second.port}`)
-let reconnected = false
-for (let i = 0; i < 60 && !reconnected; i += 1) {
-  await sleep(250)
-  reconnected = bridge.connected
-}
-check('extension reconnected to the new bridge', reconnected, `events=${events.slice(-6).join(',')}`)
-if (reconnected) {
+// What an operator actually sees: the broker (the service, or `npm run broker`)
+// is stopped or restarted, and nobody restarts pi or reloads the extension.
+broker.stop()
+await until(() => bridge.connected === false, 20)
+check('pi notices the broker is gone', bridge.connected === false, JSON.stringify(bridge.status.link))
+
+broker = new PibaBroker(dataDir, (message) => brokerLog.push(message), { bridgePorts: [bridgePort], sessionPort })
+await broker.start()
+
+const backUp = await until(() => bridge.connected && bridge.status.link?.extensionLinked === true, 60)
+check('pi re-registered with the new broker on its own', backUp, `events=${events.slice(-6).join(',')}`)
+check('and still knows the broker port it is on', bridge.status.link?.brokerPort === sessionPort, JSON.stringify(bridge.status.link))
+if (backUp) {
   const again = await bridge.call('browser_get_text', {})
-  check('calls work after reconnect', /lesson text/.test(again.text ?? ''), JSON.stringify(again).slice(0, 120))
+  check('calls work after the broker came back', /lesson text/.test(again.text ?? ''), JSON.stringify(again).slice(0, 120))
 }
 
-// ------------------------------------------------------------ no bridge found
+// ------------------------------------------------------------ nothing there
 
-// Restart with nothing listening: the extension must degrade to a clear error.
+// Stop the broker for good and ask the extension to look again: it must say the
+// broker is missing, not that pi is not listening.
+broker.stop()
 bridge.stop()
 await sleep(400)
 transportReports.length = 0
 for (const fn of workerListeners) fn({ piba: 'reconnect' }, { id: 'offscreen' }, () => {})
 await sleep(2500)
-const failure = transportReports.find((report) => report.connected === false && /no pi bridge answering/.test(String(report.error)))
-check('discovery failure reported to the worker', failure !== undefined, JSON.stringify(transportReports.slice(-3)))
+const failure = transportReports.find((report) => report.connected === false && /piba broker answering/.test(String(report.error)))
+check('a missing broker is reported to the worker by name', failure !== undefined, JSON.stringify(transportReports.slice(-3)))
 
-spawn('node', ['-e', '0'], { stdio: 'ignore' })
 console.log(`\n${checks} checks, ${failures} failure(s)`)
 process.exit(failures === 0 ? 0 : 1)

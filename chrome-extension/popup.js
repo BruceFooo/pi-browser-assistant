@@ -3,7 +3,7 @@
 const el = {
   dot: document.getElementById('dot'),
   state: document.getElementById('state'),
-  port: document.getElementById('port'),
+  broker: document.getElementById('broker'),
   followed: document.getElementById('followed'),
   opened: document.getElementById('opened'),
   hint: document.getElementById('hint'),
@@ -41,29 +41,29 @@ function showError(message) {
 function render(next) {
   status = next
   const connected = next.connected === true
-  const linked = (next.sessions || []).filter((session) => session.connected === true)
+  const piCount = Number(next.piCount ?? (Array.isArray(next.piSessions) ? next.piSessions.length : 0))
   el.dot.className = `dot ${connected ? 'on' : next.lastError ? 'err' : ''}`
   el.state.textContent = connected
-    ? (linked.length > 1 ? `linked to ${linked.length} pi sessions` : 'linked to pi')
+    ? (piCount > 1 ? `linked for ${piCount} pi sessions` : 'linked to pi')
     : 'not linked'
   el.state.className = `state ${connected ? 'on' : 'off'}`
-  const others = linked.filter((session) => session.port !== next.port).map((session) => session.port)
-  el.port.textContent = connected
-    ? `127.0.0.1:${next.port}${others.length > 0 ? ` (+ ${others.join(', ')})` : ''}`
+  // The broker, not one pi: every pi reaches this browser through that one link.
+  el.broker.textContent = connected
+    ? `127.0.0.1:${next.broker?.bridgePort ?? '-'}`
     : (next.ports || []).join(' or ')
   el.followed.textContent = next.followed === null || next.followed === undefined
     ? 'none'
-    : `#${next.followed}${next.opened?.includes(next.followed) ? ' (opened by pi)' : ''}`
+    : `#${next.followed}${next.opened?.includes(next.followed) ? ' (opened by pi)' : ''}${next.followedBy ? ` by ${next.followedBy}` : ''}`
   el.opened.textContent = String((next.opened || []).length)
   el.control.checked = next.controlEnabled !== false
   el.devtools.checked = next.devtoolsEnabled === true
   renderApprovals(next.approvals || [])
   renderDevTools(next.devtools)
   el.hint.textContent = connected
-    ? (linked.length > 1
-      ? `These pi sessions share one browser: each follows its own tab, and closing tabs is limited to the ones that session opened. The fields above describe session ${next.port}; switch it in the side panel.`
+    ? (piCount > 1
+      ? `These pi sessions share one browser: one followed tab (${piCount} pi drive the same tab), and closing tabs covers every tab pi opened.`
       : 'pi can now read and drive the followed tab. Use /piba in pi for the same information.')
-    : 'Start pi in a terminal (it listens on loopback automatically), then press Reconnect now.'
+    : 'Start the piba broker (net start piba-broker, or npm run broker) and load pi, then press Reconnect now.'
   if (!next.lastError) el.error.hidden = true
   else showError(String(next.lastError))
 }

@@ -26,7 +26,7 @@ const el = {
 }
 
 const inDevtools = typeof chrome.devtools !== 'undefined' && !!chrome.devtools.inspectedWindow
-let state = { connected: false, port: null, instanceId: null, lastError: null, controlEnabled: true, devtoolsEnabled: false, devtools: null, approvals: [], followed: null, opened: [], captureEnabled: false, captureTab: null, tools: [] }
+let state = { connected: false, piCount: 0, piSessions: [], followedBy: null, lastError: null, controlEnabled: true, devtoolsEnabled: false, devtools: null, approvals: [], followed: null, opened: [], captureEnabled: false, captureTab: null, tools: [] }
 
 /**
  * The tool list the panel offers as a dropdown. pi reports its real list in the
@@ -82,13 +82,14 @@ function ask(message) {
 // ---------------------------------------------------------------------- status
 
 function renderStatus() {
-  const sessions = state.sessions ?? []
-  const linkedCount = sessions.filter((session) => session.connected === true).length
+  // One browser state for every pi (ADR-0002): the panel never asks which pi it is
+  // talking about, because there is nothing per-pi to talk about.
+  const piCount = Number(state.piCount ?? (Array.isArray(state.piSessions) ? state.piSessions.length : 0))
   el.dot.classList.toggle('on', state.connected === true)
   el.status.textContent = state.connected
-    ? (linkedCount > 1
-      ? `connected to ${linkedCount} pi sessions (this panel shows port ${state.port})`
-      : `connected to pi on port ${state.port}`)
+    ? (piCount > 1
+      ? `connected - ${piCount} pi sessions drive this one browser`
+      : 'connected to pi')
     : 'not connected to pi'
   const dt = document.querySelector('button[data-action="toggle-devtools"]')
   if (dt !== null) dt.textContent = `Allow developer tools: ${state.devtoolsEnabled === true ? 'on' : 'off'}`
@@ -96,11 +97,11 @@ function renderStatus() {
   const toggle = document.querySelector('button[data-action="toggle"]')
   if (toggle !== null) toggle.textContent = `Allow control: ${state.controlEnabled ? 'on' : 'off'}`
   const rows = [
-    ['bridge port', state.port === null ? '-' : state.port],
-    ['pi instance', state.instanceId === null ? '-' : String(state.instanceId).slice(0, 13)],
-    ['followed tab', state.followed === null || state.followed === undefined ? 'none' : `#${state.followed}`],
-    ['pi tabs open', (state.opened ?? []).length],
-    ['pi sessions', describeSessions(sessions)],
+    ['followed tab', state.followed === null || state.followed === undefined
+      ? 'none'
+      : `#${state.followed}${state.followedBy ? ` (last followed by ${state.followedBy})` : ''}`],
+    ['pi tabs open', `${(state.opened ?? []).length} (one set for every pi)`],
+    ['pi on this browser', describePiSessions(state)],
     ['last error', state.lastError === null ? 'none' : state.lastError],
     ['developer tools', state.devtoolsEnabled === true
       ? 'allowed without asking'
@@ -111,13 +112,12 @@ function renderStatus() {
       : 'off: the debugger attaches only when pi runs a developer-tools call'],
   ]
   el.meta.innerHTML = rows.map(([k, v]) => `<b>${escapeHtml(k)}</b><span>${escapeHtml(v)}</span>`).join('')
-    + primarySwitcherHtml(sessions)
   renderToolPick()
   syncCapture()
   el.hint.textContent = state.connected
     ? 'pi can see this browser. The tools appear in the model session as browser_snapshot, browser_click and so on.'
-    : 'Start pi (it opens a loopback listener automatically) and press Reconnect. If pi is already running, run "Run connection check" and read the log below.'
-  el.warn.innerHTML = state.connected ? '' : '<div class="warn">Until pi is reached, no browser tool will work. The log below shows exactly where the attempt fails: port discovery, the socket, or the hello handshake.</div>'
+    : 'Start the piba broker (net start piba-broker, or npm run broker) and start pi, then press Reconnect. If both are running, run "Run connection check" and read the log below.'
+  el.warn.innerHTML = state.connected ? '' : '<div class="warn">Until the broker and pi are reached, no browser tool will work. The log below shows exactly where the attempt fails: port discovery, the socket, or the hello handshake.</div>'
 }
 
 function escapeHtml(value) {
@@ -125,59 +125,20 @@ function escapeHtml(value) {
 }
 
 /**
- * One line naming every pi session this extension holds a link to.
+ * One read-only line naming the pi sessions that share this browser.
  *
- * One pi session per terminal, one extension per browser, so a user running two
- * sessions needs to see which tab belongs to which of them - otherwise "the
- * followed tab" is ambiguous the moment both drive the same browser.
- * @param {Array<object>} sessions - the sessions array from the worker status.
+ * It answers "is my other pi still driving Chrome?" without offering any control:
+ * the panel acts on the browser, not on one pi, so there is nothing to switch
+ * (ADR-0002).
+ * @param {object} panelState - the panel's status state.
  * @returns {string} A plain-text summary, 'none' when nothing is linked.
  */
-function describeSessions(sessions) {
-  if (!Array.isArray(sessions) || sessions.length === 0) return 'none'
-  return sessions.map((session) => `${sessionPortTag(session)} ${sessionLabel(session)}: `
-    + `tab ${session.followed === null || session.followed === undefined ? 'none' : `#${session.followed}`}, `
-    + `${(session.opened ?? []).length} own tab(s)${session.primary ? ' [shown here]' : ''}`).join(' | ')
-}
-
-/**
- * Short name for one pi session: the name pi gave it, else the process it runs in.
- * @param {object} session - one entry from the worker status sessions array.
- * @returns {string} the label.
- */
-function sessionLabel(session) {
-  const label = String(session.label ?? '').trim()
-  return label === '' ? `pi ${String(session.instanceId ?? '?').slice(0, 8)}` : label
-}
-
-/**
- * Where a session's link lives. A pi that owns its own bridge shows a port; a pi
- * hanging off the piba broker has no port of its own, so it is marked 'shared'.
- * @param {object} session - one entry from the worker status sessions array.
- * @returns {string} the tag to prefix the label with.
- */
-function sessionPortTag(session) {
-  return typeof session.port === 'number' ? `port ${session.port}` : 'shared'
-}
-
-/**
- * Buttons to point this panel at another pi session.
- *
- * The panel's Follow/Close-tabs controls act on one session at a time, so with
- * more than one linked the user needs a way to say which one. Rendered as raw
- * HTML because the row value carries controls, not text; the click is handled by
- * the delegated listener in the actions section.
- * @param {Array<object>} sessions - the sessions array from the worker status.
- * @returns {string} A `<b>/<span>` row, or '' when there is nothing to switch.
- */
-function primarySwitcherHtml(sessions) {
-  if (!Array.isArray(sessions) || sessions.length < 2) return ''
-  const buttons = sessions
-    .filter((session) => session.primary !== true)
-    .map((session) => `<button data-action="primary" data-value="${escapeHtml(String(session.key))}">show ${escapeHtml(sessionLabel(session))}</button>`)
-    .join('')
-  if (buttons === '') return ''
-  return `<b>this panel acts on</b><span>${buttons}</span>`
+function describePiSessions(panelState) {
+  const names = Array.isArray(panelState.piSessions) ? panelState.piSessions.filter((name) => name !== '') : []
+  if (names.length === 0) return panelState.connected === true ? 'this pi only' : 'none'
+  return names.length <= 3
+    ? names.join(', ')
+    : `${names.slice(0, 3).join(', ')} (+${names.length - 3} more)`
 }
 
 /**
@@ -301,15 +262,9 @@ document.querySelectorAll('button[data-action]').forEach((button) => {
   })
 })
 
-// The meta rows are rendered at runtime, so their buttons cannot be wired up
-// with the static listeners above: one delegated listener covers the session
-// switcher.
-el.meta.addEventListener('click', async (event) => {
-  const button = event.target instanceof Element ? event.target.closest('button[data-action="primary"]') : null
-  if (button === null) return
-  await ask({ piba: 'popup', action: 'primary', value: button.dataset.value })
-  await refreshStatus()
-})
+// The meta rows are rendered at runtime. There used to be a delegated listener
+// here for the session switcher; the panel has nothing to switch any more, so one
+// browser state removed both the buttons and the listener.
 
 async function activeTabId() {
   if (inDevtools) return chrome.devtools.inspectedWindow.tabId

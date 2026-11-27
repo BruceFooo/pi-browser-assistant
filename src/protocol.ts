@@ -44,9 +44,6 @@ export const SESSION_PATH = '/piba/session'
 /** A pi session must register itself within this window of connecting. */
 export const REGISTER_TIMEOUT_MS = 5_000
 
-/** How long the broker remembers a vanished session's browser state (tabs it opened, the tab it follows). */
-export const SESSION_MEMORY_TTL_MS = 12 * 60 * 60 * 1000
-
 /**
  * How often a session link retries the broker when it is down.
  * Kept short so a pi that started while the broker was restarting sees the browser
@@ -112,17 +109,31 @@ export type ServerFrame =
       /**
        * Which pi session this call belongs to.
        *
-       * Only the broker sends it: one extension socket now serves many sessions,
-       * and the extension needs to know whose followed tab, snapshot baseline and
-       * tab ownership a call should act on. A call without it means "the pi that
-       * owns this socket", which is what a direct (broker-less) link always meant.
+       * Only the broker sends it: one extension socket now serves many sessions, and
+       * the extension uses the key for attribution (badge, panel, logs) and for that
+       * caller's snapshot delta baseline. It is not a scope: one followed tab and one
+       * set of pi-owned tabs are shared by every session (ADR-0002). A call without
+       * it means "whoever owns this socket", which is what a direct link always meant.
        */
       s?: string
+      /**
+       * The calling session's own limits, forwarded from the session link. Budgets
+       * describe the caller's context window, not the browser, so they are never
+       * taken from another session.
+       */
+      caps?: BridgeCaps
     }
   | { t: 'tool.cancel'; id: number }
   | { t: 'event'; type: string; detail?: string }
   | { t: 'ping' }
   | { t: 'error'; code: string; message: string }
+
+/** One pi the broker currently has registered, for the roster both sides display. */
+export interface BrokerRosterEntry {
+  key: string
+  label?: string
+  pid?: number
+}
 
 /** Negotiated limits the pi side advertises to the browser extension. */
 export interface BridgeCaps {
@@ -185,27 +196,31 @@ export type SessionFrame =
       token: string
       /** Stable identity of this pi session (pi's session id). */
       key: string
-      /** Human-readable handle for the broker log and the panel. */
+      /** Human-readable handle for the broker log, the extension badge and the panel. */
       label?: string
       pid?: number
       tools?: string[]
-      /** The key this process used for the session it just left, when known. */
-      previousKey?: string
     }
   | {
       t: 'register.ok'
       sessionKey: string
       /** Whether the broker currently holds a live extension link. */
       extensionLinked: boolean
-      /** Tabs this session (or the one it was forked from) left behind. */
-      leftover?: { followed: number | null; opened: number[] } | null
     }
   | { t: 'register.reject'; code: string; message: string }
-  | { t: 'tool.call'; id: number; name: string; args: Record<string, unknown>; expiresAt?: number }
+  | {
+      t: 'tool.call'
+      id: number
+      name: string
+      args: Record<string, unknown>
+      expiresAt?: number
+      /** This pi's current limits, so the browser sizes the answer for the right context. */
+      caps?: BridgeCaps
+    }
   | { t: 'tool.cancel'; id: number }
   | { t: 'tool.result'; id: number; ok: true; result: ToolResult }
   | { t: 'tool.result'; id: number; ok: false; error: { code: string; message: string } }
-  | { t: 'sessions'; detail: string }
+  | { t: 'sessions'; extensionLinked: boolean; bridgePort: number | null; sessions: BrokerRosterEntry[] }
   | { t: 'event'; type: string; detail?: string }
   | { t: 'ping' }
   | { t: 'pong' }

@@ -157,18 +157,25 @@ try {
   check(backA.id === 1 && backA.ok === true, 'the answer comes back under the session-local id')
   check(JSON.stringify(backA.result ?? {}).includes('tab 7'), 'the result payload survives the relay')
 
-  // session B takes over A's state (this is what a pi session switch looks like)
+  // session B joins the same broker: it gets the browser as it stands, and both
+  // of them hear the roster (there is nothing to inherit - one browser, one state).
   const b = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${token}`)
   await b.opened
-  send(b.ws, { t: 'register', token, key: 'sess-b', label: '会话 B', pid: 4242, previousKey: 'sess-a' })
+  send(b.ws, { t: 'register', token, key: 'sess-b', label: '会话 B', pid: 4242 })
   const okB = await b.next((f) => f.t === 'register.ok')
   check(okB.sessionKey === 'sess-b', 'session B got its own key')
-  check((okB.leftover?.opened ?? []).includes(7), `B inherited the tabs A opened (got ${JSON.stringify(okB.leftover)})`)
-  const migrated = await ext.next((f) => f.t === 'event' && f.type === 'session.migrate')
-  const moved = JSON.parse(migrated.detail ?? '{}')
-  // A followed its tab 7, so the switch keeps that one open: close must be an array, and
-  // the tab the session was following is never in it.
-  check(moved.from === 'sess-a' && moved.to === 'sess-b' && Array.isArray(moved.close) && !moved.close.includes(7), `the switch named the tabs to close, keeping the followed one (${migrated.detail})`)
+  check(okB.extensionLinked === true, 'B finds the browser already linked, as it is')
+  check(okB.leftover === undefined, 'B inherits nothing from A')
+  const rosterB = await b.next((f) => f.t === 'sessions')
+  check(rosterB.extensionLinked === true && Array.isArray(rosterB.sessions) && rosterB.sessions.length === 2, `the roster reaches the new pi as structured fields (${JSON.stringify(rosterB).slice(0, 160)})`)
+  const rosterA = await a.next((f) => f.t === 'sessions' && Array.isArray(f.sessions) && f.sessions.length === 2)
+  check(Array.isArray(rosterA.sessions) && rosterA.sessions.some((entry) => entry.key === 'sess-b'), 'A learns B joined the same browser')
+  send(b.ws, { t: 'tool.call', id: 1, name: 'browser_get_text', args: {} })
+  const relayB = await ext.next((f) => f.t === 'tool.call' && f.name === 'browser_get_text')
+  check(relayB.s === 'sess-b', 'B is relayed to the same extension link')
+  send(ext.ws, { t: 'tool.result', id: relayB.id, ok: true, result: { text: 'shared browser' } })
+  const backB = await b.next((f) => f.t === 'tool.result')
+  check(backB.id === 1 && /shared browser/.test(JSON.stringify(backB.result ?? {})), 'B gets an answer from the one browser')
 
   // two sessions, same tab: the second call must wait for the first answer
   let inFlight = 0
@@ -195,10 +202,12 @@ try {
   check(resA.ok && resB.ok && !overlapped, `calls on one tab serialized across sessions (overlap=${overlapped})`)
   check(answered === 2, 'both calls were answered')
 
-  // release: the extension is told, and the state is not inherited any more
-  send(b.ws, { t: 'event', type: 'session.release' })
-  const released = await ext.next((f) => f.t === 'event' && f.type === 'session.release')
-  check(released.detail.includes('sess-b'), `the extension was told which session released (${released.detail})`)
+  // a pi going away changes nothing for the other: the roster shrinks, the
+  // browser state stays where it always was - in the extension.
+  b.ws.close()
+  const rosterAfterLeave = await a.next((f) => f.t === 'sessions' && Array.isArray(f.sessions) && f.sessions.length === 1)
+  check(Array.isArray(rosterAfterLeave.sessions) && rosterAfterLeave.sessions.length === 1 && rosterAfterLeave.sessions[0].key === 'sess-a', `the roster follows a pi leaving (${JSON.stringify(rosterAfterLeave.sessions)})`)
+  check(rosterAfterLeave.extensionLinked === true, 'and the browser is still linked for the pi that stayed')
 
   // a wrong token never gets to call tools
   const bad = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${'x'.repeat(token.length)}`)

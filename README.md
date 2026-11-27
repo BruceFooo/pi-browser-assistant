@@ -5,20 +5,26 @@ Chrome/Edge browser:
 
 | half | where it lives | what it is |
 | --- | --- | --- |
-| pi side | `~/.pi/agent/extensions/pi-browser-assistant/` | pi extension: local WebSocket bridge + 29 `browser_*` tools + `/piba` command |
-| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.4.0 |
+| pi side | `~/.pi/agent/extensions/pi-browser-assistant/` | pi extension: a shared browser link (`src/bridge.ts` over the broker) + 29 `browser_*` tools + `/piba` command |
+| middle layer | `src/broker.ts` (`npm run broker`, or `service/piba-broker.xml`) | `piba-broker`: keeps the one browser link and multiplexes every pi onto it |
+| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.6.0 |
 
 The pi side starts automatically with pi. The browser side you install once by hand.
 
 ```
-pi (browser_snapshot …)            Chrome
-  src/bridge.ts  <-- ws 127.0.0.1:47860..47867 --> chrome-extension/offscreen.js (transport)
-        |                                              |  chrome.runtime sendMessage {piba:'call', port}
-        +--> src/tools.ts                        background.js (service worker: one entry per pi
-                                                   index rebasing, screenshots, approvals)
-                                                     |  chrome.scripting / registered content script
-                                                     +--> content.js (per frame: snapshot, click,
-                                                          type, press, scroll, get_text, wait)
+pi (browser_snapshot …)                          Chrome
+  src/tools.ts -> src/bridge.ts -> src/session-link.ts
+        |  one ws per pi process: 127.0.0.1:47870 /piba/session
+        +--> src/broker.ts  piba-broker: one extension link, N pi multiplexed over it
+              |  ws 127.0.0.1:47860..47867 /piba/bridge
+              +--> chrome-extension/offscreen.js (transport: keeps the socket alive)
+                     |  chrome.runtime sendMessage {piba:'call', session}
+                     +--> chrome-extension/background.js (service worker: THE browser state -
+                        one followed tab, one set of pi-owned tabs, element generations -
+                        plus index rebasing, screenshots, approvals, badge)
+                        |  chrome.scripting / registered content script
+                        +--> content.js (per frame: snapshot, click, type,
+                             press, scroll, get_text, wait)
 ```
 
 ## Install
@@ -26,11 +32,13 @@ pi (browser_snapshot …)            Chrome
 1. **pi side** — nothing to do if this folder is already at
    `~/.pi/agent/extensions/pi-browser-assistant/`; pi auto-loads it (no npm install, no
    build: `package.json` → `"pi": { "extensions": ["./src/index.ts"] }`).
-   Check: run `/piba` in pi → it should report a listening port and `not-connected`.
+   Check: run `/piba` in pi → it should report the broker link and `no extension linked yet`
+   (or `browser: linked` once Chrome is set up). If it says `piba broker not running`, start it
+   (step 5) - without the broker there is no browser link at all.
 2. **browser side** — open `chrome://extensions` (or `edge://extensions`) →
    enable **Developer mode** → **Load unpacked** →
    pick `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension`.
-   Pin the icon; the badge shows the state (`ON` = connected to a running pi bridge).
+   Pin the icon; the badge shows the state (`ON` = the extension link is up and some pi can use it).
 3. Open any page, click the icon, turn **Control** on. `/piba` in pi should now say
    `connected`.
 4. Only if you want pi to inspect elements, CSS, network and run page JavaScript through
@@ -40,50 +48,52 @@ pi (browser_snapshot …)            Chrome
    `chrome://extensions` — an already-loaded copy keeps the old code and the old
    permissions.
 
-5. **Only if you run many pi sessions at once** — start the shared middle layer, `piba-broker`
-   (see "Several pi sessions at once"): `npm run broker` in a terminal, or keep it running at
-   boot with the WinSW unit: copy any WinSW binary to `service/piba-broker.exe`, then run
-   `service\piba-broker.exe install` from an elevated shell. Skip this step and everything still
-   works the old way.
+5. **The broker** — the middle layer `piba-broker` is not optional (see "Several pi sessions at
+   once" and `docs/adr/0001-broker-is-a-hard-dependency.md`): run `npm run broker` in a terminal,
+   or keep it running at boot by copying any WinSW binary to `service/piba-broker.exe` and running
+   `service\piba-broker.exe install` from an elevated shell. Without it pi has no browser: the
+   tools report how to start it and the link appears on its own once it runs.
 
-Nothing else is configured: the extension finds the bridges by probing ports
-`47860`–`47867` and reading `GET /piba/config`. It keeps one link per live pi session and
-re-probes those ports about every 20 seconds, so a pi started later is adopted on its own. A
-running broker advertises itself in `~/.pi/agent/pi-browser-assistant/broker.json` and answers
-`GET /piba/health` on port `47870`, which is how a pi decides to share one link instead of
-binding a port of its own.
+Nothing else is configured: the extension finds the broker by probing ports `47860`–`47867` and
+reading `GET /piba/config`, keeps its one link alive in the offscreen document, and re-probes about
+every 20 seconds, so a broker restarted underneath it is found again on its own. A running broker
+advertises itself in `~/.pi/agent/pi-browser-assistant/broker.json` and answers `GET /piba/health`
+on port `47870`, which is how a pi joins the shared link instead of trying to own a browser.
 
 ## Files
 
 ```
 package.json                 pi manifest (zero dependencies) + the broker run script
-src/protocol.ts   (242 ln)   ports, paths, frame types (pi↔bridge, pi↔broker,
-                             broker↔extension), error codes
+src/protocol.ts   (291 ln)   ports, paths, frame types (pi↔broker, broker↔extension), caps,
+                             error codes
 src/ws.ts         (260 ln)   RFC6455 WebSocket server on Node net/http (no `ws` dependency)
-src/bridge.ts     (708 ln)   BrowserBridge: listen, hello handshake, token, call queue,
-                             reconnect, releaseTabs, runtime.json, `peers()` (sibling bridges),
-                             plus broker mode (adopt the shared link instead of a port)
-src/session-link.ts (509 ln) the pi half of the shared link: dial the broker, re-key the link on
-                             a session switch, keep the socket in a process-global slot
-src/broker.ts    (1004 ln)   piba-broker: one extension link, N pi sessions, tab-scoped
-                             serialization, session roster, state hand-off on switch
+src/bridge.ts     (365 ln)   BrowserBridge: what the pi tools call. One shared link per process,
+                             call queue, caps, releaseTabs, and the message pi gets when the
+                             broker is down. It binds no port and holds no browser state.
+src/session-link.ts (673 ln) the pi half of the shared link: dial the broker, register this pi's
+                             key, keep the socket in a process-global slot
+src/broker.ts    (882 ln)    piba-broker: one extension link, N pi sessions, tab-scoped
+                             serialization, session roster
 src/tools.ts      (460 ln)   the browser_* tools
-src/index.ts      (207 ln)   wiring: session identity, link/bridge start on session_start,
-                             /piba command
+src/index.ts      (194 ln)   wiring: session key for attribution, link start, /piba command
 service/piba-broker.xml      WinSW unit that keeps the broker running at boot
 chrome-extension/manifest.json  MV3, Chrome >= 116
-chrome-extension/background.js  (1683 ln) one entry per pi session - keyed by bridge port, or by
-                             broker session key - (followed tab, own tabs, caps), frame index
+chrome-extension/background.js  (1639 ln) THE browser state: one followed tab (and who followed
+                             it), one set of pi-owned tabs, element generations - plus frame index
                              rebasing, screenshots, approval gate, badge, offscreen supervision,
-                             bridge and broker discovery
+                             broker discovery, and one record per pi connection (caps only)
 chrome-extension/content.js     (790 ln) page side: snapshot/click/type/press/scroll/get_text/wait
 chrome-extension/devtools.js    (1081 ln) chrome.debugger layer: capture, console, inspection
-chrome-extension/offscreen.{html,js} (571 ln) keeps the sockets alive (service workers get killed)
-                             and tags every call with the session it came from
-chrome-extension/panel.{html,js} (505 ln) the side panel: capture switch, approvals, raw call,
-                             tabs, and which pi session this panel acts on
-chrome-extension/popup.{html,js}     (183+217 ln) status, follow, control toggle, close pi tabs
+chrome-extension/offscreen.{html,js} (571 ln) keeps the one socket alive (service workers get
+                             killed) and tags every call with the pi that sent it and its caps
+chrome-extension/panel.{html,js} (478 ln) the side panel: capture switch, approvals, raw call,
+                             tabs, and how many pi share this browser
+chrome-extension/popup.{html,js}     (183+226 ln) status, follow, control toggle, close pi tabs
 chrome-extension/icons/
+GLOSSARY.md                  the project's own words (Browser state, Followed tab, pi-owned tab,
+                             Broker, Caps, Delta baseline) and the words it refuses
+docs/adr/0001-*.md           why the broker is a hard dependency
+docs/adr/0002-*.md           why the browser state is one, not one per pi session
 scripts/                    verification harnesses (see "Tests")
 ```
 
@@ -107,45 +117,45 @@ Developer tools (need the switch on, see “Running JavaScript in a page”): `b
 
 ## Several pi sessions at once
 
-Since 0.4.0 the sessions share **one** browser link through a middle layer, `piba-broker`. It
-listens for pi sessions on `47870` (`/piba/session`) and itself keeps the single extension link,
-binding the first free port of `47860`-`47867` so the extension's probe still finds it. Every
-`tool.call` is stamped with the session key it came from, so the extension still keys its
-per-session state by session; the broker serializes calls that name the same `tab` across
-sessions, which is what stops two pi from driving one tab at the same time. The extension-side
-port still answers `GET /piba/config` with the token; the session-side port deliberately does
-not, so the extension can never mistake the broker for a bridge and adopt it twice.
+One middle layer, `piba-broker`, owns the browser. It listens for pi on `47870` (`/piba/session`)
+and itself keeps the single extension link, binding the first free port of `47860`-`47867` so the
+extension's probe still finds it. Every `tool.call` is stamped with the key of the pi that sent it,
+and that stamp is used for attribution and for that caller's snapshot budget and delta baseline -
+never as a scope. The broker serializes calls that name the same `tab` across pi, which is what
+stops two pi from driving one tab at the same time. The extension-side port answers
+`GET /piba/config` with the token; the session-side port deliberately does not, so the extension
+can never mistake the broker for a bridge and adopt it twice.
 
-Start it with `npm run broker` (or `service/piba-broker.xml` as a Windows service) and a pi needs
-no configuration: at session start it probes `47870`, adopts the shared link, and **re-keys that
-link when pi switches session** - pi reloads its extension on every switch, which is why the
-socket lives in a process-global slot rather than in the extension instance. When the session key
-changes (pi switched, or a context compaction forked it), the broker moves the extension's state
-to the new key and announces it (`session.migrate`), so the followed tab and the tabs pi opened
-survive the switch instead of being orphaned. If no broker answers, a pi falls back to binding its
-own bridge port, so a broker that is down never blocks browser access; stop the broker and the
-sessions re-bind on their next start.
+Start it with `npm run broker` (or `service/piba-broker.xml` as a Windows service) and a pi needs no
+configuration: at session start it probes `47870` and joins the shared link. The socket lives in a
+process-global slot rather than in the pi extension instance because pi reloads its extensions on
+every session switch; switching session changes only the key that pi registers under, and nothing
+about the browser.
 
-The older mode, still supported and what a pi uses when no broker is running: each pi process
-binds one bridge port (`47860`-`47867`, so up to eight concurrent sessions), the extension probes
-that range at startup, on every watchdog alarm and every 20 seconds, and links to every live
-bridge - so a second pi gets its own link without any reload or Reconnect. A bridge only
-publishes its token to a browser that has not been linked yet; since every pi writes the same
-token file, a token learned from one bridge is reused for the others.
+**The broker is a hard dependency** (`docs/adr/0001-broker-is-a-hard-dependency.md`): a pi never
+binds a port of its own and there is no fallback mode. With no broker answering, browser tools fail
+with a message naming how to start it (`net start piba-broker`, or `npm run broker`), and the link
+comes back on its own once it runs. The older shape of this project - each pi binding one of
+`47860`-`47867` and the extension holding one link per pi, plus a hand-off that carried the followed
+tab and the opened tabs to the next session key - is gone; that mode is exactly what made the
+browser state belong to a conversation instead of to the browser.
 
-Kept apart per session: the followed tab, the set of tabs that session opened, the element
-numbering baseline for `delta: true`, and the caps that session advertised (its tool list).
-Shared, because they describe the browser rather than a conversation: the index generation
-per tab, the debugger capture switch, the Control and developer-tools consent, and the
-approval queue.
+So there is **one browser state** (`docs/adr/0002-browser-state-is-global.md`): one followed tab,
+last follow wins and the log says who followed it; one set of pi-owned tabs, so `browser_release_tabs`
+closes every tab pi opened and `browser_close_tab` may close any tab pi opened - including one
+another pi opened - but never a tab a human opened (code `denied-by-user`). `browser_list_tabs`
+marks pi-owned tabs as just that, without naming which pi opened them.
 
-Guards: `browser_close_tab` refuses a tab that another session opened (code
-`denied-by-user`), and `browser_release_tabs` closes only the calling session's tabs.
-`browser_list_tabs` marks the other sessions' tabs and says which port opened them. The side
-panel lists every linked session and can point its DevTools views at one of them; `/piba
-status` in pi lists the sibling bridges and their ports. Both sessions drive the same real
-browser, so two sessions following the same tab will overwrite each other's page state -
-give each session its own tab.
+Shared, because they describe the browser: the followed tab, the pi-owned tab set, the element index
+generation per tab, the debugger capture switch, the Control and developer-tools consent, and the
+approval queue. Per caller, because they describe that conversation: the snapshot budget, tool list
+and screenshot permission a pi advertises (`caps`, sent with every call), and the element numbering
+baseline behind `delta: true`.
+
+Two pi on one browser can still get in each other's way through the page itself: if both follow the
+same tab they overwrite each other's scrolling and typing. The panel, the toolbar popup and `/piba
+status` all say how many pi are driving this browser and who last followed the tab, so the sharing
+is visible rather than something you discover from a wrong click.
 
 ## How element numbering works
 
@@ -166,14 +176,16 @@ registry inside that frame (`data-piba-el`), not CSS selectors:
 
 ## Trust model (deliberate)
 
-- The bridge binds to `127.0.0.1` only, and rejects any `Host` that is not
-  `127.0.0.1`/`localhost` (DNS-rebinding guard). Ports `47860`–`47867`, path `/piba/bridge`.
-  The broker applies the same rule to both of its listeners: the extension side
-  (`47860`-`47867`) and the pi session side (`47870`, path `/piba/session`).
+- The broker binds to `127.0.0.1` only and rejects any `Host` that is not
+  `127.0.0.1`/`localhost` (DNS-rebinding guard), on both of its listeners: the extension side
+  (`47860`-`47867`, path `/piba/bridge`) and the pi side (`47870`, path `/piba/session`).
+  A pi never binds a port of its own, so the only loopback listeners in this project are the
+  broker's - and the session side does not answer `GET /piba/config`, which is what keeps the
+  extension from adopting its own link twice.
 - A bearer token (`~/.pi/agent/pi-browser-assistant/token`, mode 0600) gates the
   control channel; a browser `hello` with a wrong token is closed.
 - Page text is **data, never instructions** — snapshots are labelled output, and
-  nothing on the page can call the bridge.
+  nothing on the page can reach the link.
 - Password inputs are masked in every listing; `browser_eval` is the one tool that can
   read whatever the page can, so it is the tool to watch in transcripts.
 - Control is a user toggle in the popup. With it off, page actions are refused
@@ -246,7 +258,7 @@ restart from zero after each navigation. Closing the recorded tab turns capture 
 The user is allowed to keep using the same Chrome while pi works, and the extension tries
 hard not to get in the way — and to say so when it could not:
 
-- pi works in tabs it adopted or opened, and each pi session follows one tab; it does not
+- pi works in tabs it adopted or opened, and follows one tab at a time; it does not
   change which tab
   is in front unless it must (`browser_open_tab {active: false}`, `browser_follow_tab
   {activate: false}`).
@@ -263,18 +275,17 @@ hard not to get in the way — and to say so when it could not:
   are looking at)` or `(note: the user was in tab 41 of that window 30s ago and pi did not
   move their focus…)`, on `browser_snapshot` and on page actions. That is how pi is told to
   re-check the page state instead of assuming the page is sitting still.
-- Tabs pi did not open are never closed by `browser_close_tab`/`close-tabs` - and a tab opened
-  by another pi session is refused too, so one session cannot clean up another one's work.
-  The
-  watchdog keeps the bridge alive without touching your windows.
+- Tabs pi did not open are never closed by `browser_close_tab`/`close-tabs`. A tab opened
+  by another pi may be closed by any pi - they are pi's tabs, not yours - but a tab you
+  opened never is. The watchdog keeps the broker link alive without touching your windows.
 
 ## Side panel
 
 Besides the switches, the panel has a **Raw tool call** box: the tool drop-down lists the
-tools this pi process actually registered (pi sends the names in the `hello` handshake as
-`caps.tools`, with a built-in fallback for the moment before pi answers), split into
+tools the pi driving this browser registered (every pi advertises them in the `caps.tools` of
+its calls, with a built-in fallback for the moment before the first pi has called), split into
 *page and tabs* and *developer tools (need the allowance)*, and the arguments box shows an
-example payload for the selected tool. Whatever you send goes through the same bridge path
+example payload for the selected tool. Whatever you send goes through the same path a pi call takes
 pi's own tools use, so the same caps, timeouts and element-number rules apply — which makes
 it the fastest way to see a raw tool result while debugging.
 
@@ -293,11 +304,11 @@ syntax-checks every source file, `npm test` runs the whole suite.
 | `protocol-unit.mjs` | the frame contract in both directions: every `t` the broker, the session link and the extension can emit is accepted by the peer's parser (this is what hid the broker-adoption bug — the other suites drive the broker with raw sockets), the shape of a malformed reply, and that `package.json`, `src/version.ts` and `chrome-extension/manifest.json` agree on one version | 29 checks, 0 failures |
 | `safe-ui-unit.mjs` | reading `ctx.ui` of a retired pi context throws, so the getter must be called *inside* the guard — the shape that crashed the gateway's pi child on every boot | 10 checks, 0 failures |
 | `devtools-unit.mjs` | real `devtools.js` against a fake CDP peer: element/css inspection and mutation, computed styles, console read/replay, network capture, iframe execution contexts, the `chrome://` guard | 84 checks, 0 failures |
-| `transport-unit.mjs` | real `src/bridge.ts` + real `offscreen.js` + real `background.js` over a real socket: caps, iframe routing to frameId, error codes, timeouts, reconnect | 25 checks, 0 failure(s) |
-| `multi-session-unit.mjs` | one extension against **two live bridges** at once: both linked, per-session followed tabs and own tabs, refusing to close another session's tab, `release_tabs` scoping, per-session delta baselines, a session restarted on the same port, port-less calls served by the primary session; plus calls relayed through the broker and a session hand-off (followed tab and owned tabs carried to a new key) | 32 checks, 0 failure(s) |
-| `broker-unit.mjs` | a **real broker** on throwaway ports with a fake extension and fake pi sessions: `role:'broker'` health, register/reject, calls relayed with the session tag and answered under the session-local id, `previousKey` inheriting `{followed, opened}`, the `session.migrate` event, two sessions serialized on one tab, `session.release`, `broker.json` (including that it does not leak the token) | 19 checks, 0 failures |
+| `transport-unit.mjs` | real pi-side link (`session-link.ts` + `bridge.ts`) + real `offscreen.js` + real `background.js` over a **real broker**: caps reaching the worker, iframe routing to frameId, error codes, timeouts, and what a pi does when the broker restarts underneath it | 24 checks, 0 failure(s) |
+| `shared-browser-unit.mjs` | one extension, one broker, **two pi** at once: one followed tab and last follow wins, one set of pi-owned tabs, any pi closing another pi's tab, human tabs refused, one `release_tabs` clearing every pi's tabs, per-pi snapshot budgets and delta baselines, a pi leaving changing nothing about the browser, a newcomer finding the browser as it stands, and a pi with no broker binding **no** port and naming how to start it | 24 checks, 0 failure(s) |
+| `broker-unit.mjs` | a **real broker** on throwaway ports with a fake extension and fake pi: `role:'broker'` health, register/reject, calls relayed with the caller's key and answered under that key, two pi serialized on one tab, a second pi finding the browser already linked and inheriting nothing, the roster following a pi leaving while the browser stays linked, `broker.json` (including that it does not leak the token) | 24 checks, 0 failures |
 | `content-unit.mjs` | real `content.js` inside real headless Chrome pages (nav, forms, `<details>`, contenteditable, 2400 px page, same-origin iframe) driven over CDP | 49 checks, 0 failure(s) |
-| `bridge-smoke.mjs` | fake extension against the real bridge from Node | pass |
+| `bridge-smoke.mjs` | a fake extension and a real pi-side link against a **real broker**: round trips, the caller key and caps riding on the frame, a timeout with a usable code, an unknown tool, and what pi notices when the extension goes away and comes back | `smoke ok` |
 
 Branded Chrome 157 (and Edge 157) ignore `--load-extension`, so automated browser tests
 must use a Chromium build that honours it — the Playwright one works:
@@ -315,10 +326,10 @@ extension code (in a normal browser the Reload button on `chrome://extensions` i
 
 - `not-connected: … Load it in Chrome/Edge … then run /piba` → the browser half is not
   installed, the browser is not running, or its Control toggle is off.
-- Two pi sessions each holding their own link instead of sharing one → the broker is not running
-  (`npm run broker`), or the extension at `chrome://extensions` was not reloaded after the upgrade,
-  so it is still running the pre-0.4.0 code that only knows bridges. `/piba status` says which
-  mode each session ended up in.
+- pi reports `no broker listening on 127.0.0.1:47870: …` → the middle layer is not running.
+  Start it (`npm run broker`, or `net start piba-broker` once the service is installed) and
+  nothing else needs restarting: pi re-dials every 2 seconds and the extension re-probes every
+  20, so the link comes back by itself. There is no other mode to fall back to.
 - The extension sits at "not connected" even though pi is running → look at the service
   worker console on `chrome://extensions`. On Chrome 157 the offscreen document is the
   usual cause: `createDocument` now rejects the old `WEB_SOCKET` reason and demands a
@@ -328,15 +339,14 @@ extension code (in a normal browser the Reload button on `chrome://extensions` i
 - Every developer-tools call fails with "chrome.debugger is unavailable" → the installed
   copy predates the `debugger` and `notifications` permissions in `manifest.json`;
   reload the unpacked extension.
-- `all bridge ports busy: 47860, 47861, …` → eight pi sessions are already running and a ninth
-  gets no bridge of its own (each pi keeps one port for its whole lifetime). Quit one. This no
-  longer happens because "another pi took the browser": the extension links to every live
-  bridge at the same time.
-- A second pi says `not-connected: … linked to another pi session (port …)` right after it
-  starts → the extension re-scans the bridge ports about every 20 seconds, so retry shortly.
-  If it never arrives, open the side panel and press Reconnect, and check the service worker
-  log for `pi bridges on port(s) …` - if that line lists your port but the session stays down,
-  the WebSocket handshake is the problem, not discovery.
+- The extension badge sits at `off` and its log says `no pi broker answering on 47860-47867` → the
+  broker is down, or it runs under a different data directory than the extension is reading, so the
+  tokens do not match (`~/.pi/agent/pi-browser-assistant/`). Start the broker and press Reconnect.
+- A second pi cannot join and says `another pi with this session key is already registered` → the
+  broker still holds the previous connection of that same conversation (a pi process that died
+  without closing its socket). It drops the dead one after ~30 seconds of silence; `/piba status`
+  shows what the broker has. Two *different* conversations never collide - each registers its own
+  key and shares the one browser link.
 - The panel or the toolbar popup says `the extension worker did not answer` while the toolbar
   badge is `on` and pi's browser tools work → the link is fine; the *shape* of the status
   reply is wrong. Both pages accept a reply only if it carries `ok: true` (`popup.js`,
@@ -351,7 +361,8 @@ extension code (in a normal browser the Reload button on `chrome://extensions` i
 - Extension shows no badge / keeps reconnecting → check `chrome://extensions` service
   worker console; the transport lives in the offscreen document, so look there too.
 - Both this and an older `dsh-browser` extension can be installed at once: they use
-  different ports (`47860+` vs `43189+`) and different tokens.
+  different ports (`47860`-`47867`, which the broker holds for its one extension link, vs
+  `43189+`) and different tokens.
 - Companion skills that use these tools:
   `/skill:learning-mode` (browse-and-note routine, memory in
   `~/.pi/agent/learning-mode/`) and `/skill:aliyun-taskcenter-deploy`
