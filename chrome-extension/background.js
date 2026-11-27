@@ -85,6 +85,8 @@ const memory = {
   piRoster: null,
   controlEnabled: true,
   devtoolsEnabled: false,
+  /** trusted input: click/type/press/scroll through the debugger's real events. */
+  trustedInputEnabled: false,
   captureEnabled: false,
   captureTab: null,
 }
@@ -451,6 +453,13 @@ function describeCall(name, args) {
   if (name === 'browser_devtools_network') return `${args.action ?? 'status'} network capture`
   if (name === 'browser_console_logs') return 'read the page console output'
   if (name === 'browser_console_release') return 'release console object handles'
+  if (name === 'browser_click' || name === 'browser_type' || name === 'browser_press' || name === 'browser_scroll') {
+    const what = name === 'browser_click' ? `click ${target ?? 'an element'}`
+      : name === 'browser_type' ? `type into ${target ?? 'the focused field'}`
+        : name === 'browser_press' ? `press ${args.key ?? 'a key'}`
+          : `scroll ${args.direction ?? 'down'}`
+    return `${what} with trusted input (real keyboard/mouse events through the debugger)`
+  }
   return `${name} (${JSON.stringify(args).slice(0, 120)})`
 }
 
@@ -910,9 +919,11 @@ async function restore() {
     if (stored.generations && typeof stored.generations === 'object') {
       memory.generations = new Map(Object.entries(stored.generations).map(([k, v]) => [Number(k), v]))
     }
-    const local = await chrome.storage.local.get(['controlEnabled', 'devtoolsEnabled', 'captureEnabled'])
+    const local = await chrome.storage.local.get(['controlEnabled', 'devtoolsEnabled', 'trustedInputEnabled', 'captureEnabled'])
     memory.controlEnabled = local.controlEnabled !== false
     memory.devtoolsEnabled = local.devtoolsEnabled === true
+    // Trusted input rides the debugger, so it cannot outlive its allowance.
+    memory.trustedInputEnabled = local.trustedInputEnabled === true && memory.devtoolsEnabled === true
     memory.captureEnabled = local.captureEnabled === true
   } catch {
     /* first run */
@@ -1178,14 +1189,27 @@ async function callPage(args, action, caller) {
   const frame = frames[position] ?? frames[0]
   const frameArgs = { ...pageArgs(args, caller), generation, frameId: frame.frameId, base: frameBase(position) }
   if (action !== 'snapshot' && position > 0) frameArgs.maxChars = Math.min(frameArgs.maxChars, 3000)
+  // Trusted input: the content script only resolves and positions the element;
+  // the real (isTrusted) events come from the debugger, behind the same consent
+  // gate as the other developer-tools calls.
+  const trusted = await requireTrustedInput(action, args)
+  if (trusted) frameArgs.trusted = true
   try {
     const result = await sendToFrame(tab.id, frame.frameId, action, frameArgs)
+    if (result.trusted !== undefined && result.trusted !== null) {
+      const text = await dispatchTrustedInput(tab, frame, frameArgs, action, result)
+      return { text: `${text}${await presenceNote(tab.id)}` }
+    }
     return { text: `${result.text}${await presenceNote(tab.id)}` }
   } catch (error) {
     if (error instanceof ActionError && error.code === 'content-unavailable') {
       await injectContent(tab.id)
       try {
         const retry = await sendToFrame(tab.id, frame.frameId, action, frameArgs)
+        if (retry.trusted !== undefined && retry.trusted !== null) {
+          const text = await dispatchTrustedInput(tab, frame, frameArgs, action, retry)
+          return { text: `${text}${await presenceNote(tab.id)}` }
+        }
         return { text: `${retry.text}${await presenceNote(tab.id)}` }
       } catch {
         /* fall through to the original error */
@@ -1193,6 +1217,57 @@ async function callPage(args, action, caller) {
     }
     throw error
   }
+}
+
+/** Page actions the debugger can run with real, isTrusted input events. */
+const TRUSTED_ACTIONS = new Set(['click', 'type', 'press', 'scroll'])
+
+/**
+ * Decide whether a page action runs with trusted input, and get the user's
+ * consent when it must. The standing switch wins unless the call opts out with
+ * trusted: false; a call opts in with trusted: true through the same approval
+ * prompt as any other debugger use.
+ * @param {string} action - the page action name.
+ * @param {object} args - the tool arguments.
+ * @returns {Promise<boolean>} whether to run with trusted input.
+ */
+async function requireTrustedInput(action, args) {
+  if (!TRUSTED_ACTIONS.has(action)) return false
+  if (args.trusted === false) return false
+  if (args.trusted !== true && memory.trustedInputEnabled !== true) return false
+  if (memory.devtoolsEnabled === true) return true
+  const name = `browser_${action}`
+  const approved = await requestApproval(name, args)
+  if (!approved) {
+    throw new ActionError('denied-by-user', `the user did not approve this trusted-input call (${describeCall(name, args)}). Ask them to approve it in the pi Browser Assistant side panel, or to turn on "Allow developer tools" there.`)
+  }
+  // The approval is the request: let exactly one call past the layer's own gate.
+  devtools.allowOnce()
+  return true
+}
+
+/**
+ * Dispatch one trusted input action through the debugger and report it in the
+ * shape the content-script action would have returned.
+ * @param {object} tab - the target tab.
+ * @param {object} frame - the frame the content script resolved the element in.
+ * @param {object} frameArgs - the frame arguments (for the follow-up snapshot).
+ * @param {string} action - the page action name.
+ * @param {object} result - the content script's trusted payload.
+ * @returns {Promise<string>} the model-facing text.
+ */
+async function dispatchTrustedInput(tab, frame, frameArgs, action, result) {
+  const payload = result.trusted
+  await devtools.trustedInput(tab.id, tab.url, payload)
+  let line
+  if (action === 'click') line = `Clicked ${payload.role} "${payload.label}".`
+  else if (action === 'type') line = `Typed ${String(payload.text ?? '').length} char(s) into ${payload.fieldKind} "${payload.label || 'unlabelled'}".`
+  else if (action === 'press') line = `Pressed ${(Array.isArray(payload.modifiers) && payload.modifiers.length > 0 ? `${payload.modifiers.join('+')}+` : '')}${payload.key}.`
+  else line = `Scrolled ${payload.direction}.`
+  // The page just changed, so the follow-up is the same settle-then-snapshot the
+  // content-script actions do themselves; `silent` drops its "Waited" prefix.
+  const follow = await sendToFrame(tab.id, frame.frameId, 'wait', { ...frameArgs, trusted: undefined, ms: 250, silent: true })
+  return `${line} (trusted input)\n\n${follow.text}`
 }
 
 function httpUrl(raw) {
@@ -1517,6 +1592,7 @@ function handlePopup(action, value, respond) {
       lastError: memory.lastError ?? caller.lastError ?? null,
       controlEnabled: memory.controlEnabled !== false,
       devtoolsEnabled: memory.devtoolsEnabled === true,
+      trustedInputEnabled: memory.trustedInputEnabled === true,
       devtools: devtools.state(),
       tools: Array.isArray(caller.caps.tools) ? caller.caps.tools : [],
       captureEnabled: memory.captureEnabled === true,
@@ -1600,15 +1676,17 @@ function handlePopup(action, value, respond) {
   }
   if (action === 'toggle-devtools') {
     memory.devtoolsEnabled = value === true
-    const done = () => respond({ ok: true, devtoolsEnabled: memory.devtoolsEnabled, devtools: devtools.state() })
+    const done = () => respond({ ok: true, devtoolsEnabled: memory.devtoolsEnabled, trustedInputEnabled: memory.trustedInputEnabled, devtools: devtools.state() })
     if (memory.devtoolsEnabled !== true) {
       // Turning the setting off must end any session that is running, or the
       // debugger would keep capturing after the user said stop. The capture
-      // switch goes with it: nothing may stay attached behind the user's back.
+      // switch and trusted input go with it: nothing may stay attached behind
+      // the user's back.
       for (const entry of pendingApprovals()) decideApproval(entry.id, false)
       memory.captureEnabled = false
       memory.captureTab = null
-      chrome.storage.local.set({ captureEnabled: false })
+      memory.trustedInputEnabled = false
+      chrome.storage.local.set({ captureEnabled: false, trustedInputEnabled: false })
       void persist()
       devtools.revoke().then(done, done)
     } else {
@@ -1616,6 +1694,23 @@ function handlePopup(action, value, respond) {
       done()
     }
     chrome.storage.local.set({ devtoolsEnabled: memory.devtoolsEnabled })
+    return true
+  }
+  if (action === 'toggle-trusted-input') {
+    memory.trustedInputEnabled = value === true
+    if (memory.trustedInputEnabled === true && memory.devtoolsEnabled !== true) {
+      // Trusted input rides the debugger, so allowing it means allowing that
+      // too: one switch the user can understand, no hidden second allowance.
+      memory.devtoolsEnabled = true
+      devtools.resume()
+      chrome.storage.local.set({ devtoolsEnabled: true })
+    } else if (memory.trustedInputEnabled !== true && memory.devtoolsEnabled !== true) {
+      // Nothing else needs the debugger, so a session trusted input asked for
+      // must not stay attached behind the user's back.
+      devtools.revoke().catch(() => {})
+    }
+    chrome.storage.local.set({ trustedInputEnabled: memory.trustedInputEnabled })
+    respond({ ok: true, trustedInputEnabled: memory.trustedInputEnabled, devtoolsEnabled: memory.devtoolsEnabled, devtools: devtools.state() })
     return true
   }
   if (action === 'approve' || action === 'refuse') {

@@ -250,6 +250,17 @@ function pageReply(tabId, frameId, action, args) {
     throw new Error('Frame not accessible: cross-origin frame')
   }
   const where = frameId === 0 ? 'top' : `frame${frameId}`
+  // Trusted mode: the content script positions and reports; the debugger acts.
+  if (args?.trusted === true) {
+    if (action === 'click') return { ok: true, trusted: { kind: 'click', x: 120, y: 60, button: args.button ?? 'left', clicks: args.action === 'dblclick' ? 2 : Math.max(1, args.clicks ?? 1), role: 'button', label: `${where} bump` } }
+    if (action === 'type') return { ok: true, trusted: { kind: 'type', text: args.text ?? '', fieldKind: 'input', label: `${where} name` } }
+    if (action === 'press') return { ok: true, trusted: { kind: 'press', key: args.key ?? 'Enter', code: 'Enter', vk: 13, modifiers: args.modifiers ?? [], repeat: args.repeat ?? 1 } }
+    if (action === 'scroll') {
+      const direction = args.direction ?? 'down'
+      const step = args.amount ?? 800
+      return { ok: true, trusted: { kind: 'scroll', x: 400, y: 300, deltaX: 0, deltaY: direction === 'bottom' ? 10000000 : direction === 'top' ? -10000000 : direction === 'up' ? -step : step, direction } }
+    }
+  }
   switch (action) {
     case 'snapshot': {
       const lines = [
@@ -276,6 +287,7 @@ function pageReply(tabId, frameId, action, args) {
     case 'scroll':
       return { ok: true, text: `scrolled ${args.direction} in ${where}` }
     case 'wait':
+      if (args?.silent === true) return { ok: true, text: `settled viewport in ${where}` }
       return { ok: true, text: `waited ${args.ms}ms in ${where}` }
     default:
       throw new Error(`page action not implemented: ${action}`)
@@ -626,6 +638,59 @@ check('removing the followed tab clears the pointer', (await popup('status')).fo
 
 const unknown = await call('browser_frobnicate')
 check('unknown tool reported as bad-args', unknown.ok === false && /unknown browser tool/.test(unknown.error?.message ?? ''), JSON.stringify(unknown.error))
+
+// ------------------------------------------------------------- trusted input
+
+// Off by default: the content script stays synthetic and no debugger is touched.
+dbgCalls.length = 0
+pageLog.length = 0
+const plainClick = await call('browser_click', { index: 1 })
+check('trusted input off by default stays synthetic', plainClick.ok === true && !pageLog.some((entry) => entry.args?.trusted === true) && dbgCalls.length === 0, JSON.stringify({ ok: plainClick.ok, dbgCalls: dbgCalls.length, args: pageLog.at(-1)?.args }))
+
+// Per-call trusted with everything off: the user must approve it first.
+const consentClick = call('browser_click', { index: 1, trusted: true })
+await new Promise((resolve) => setTimeout(resolve, 120))
+const trustedPending = await popup('approvals')
+check('trusted input asks the user first', (trustedPending.approvals ?? []).length === 1 && /with trusted input/.test(trustedPending.approvals[0].summary), JSON.stringify(trustedPending.approvals))
+await popup('refuse', trustedPending.approvals[0].id)
+const refusedTrusted = await consentClick
+check('refused trusted input is a clear error', refusedTrusted.ok === false && refusedTrusted.error?.code === 'denied-by-user' && /did not approve this trusted-input call/.test(refusedTrusted.error?.message ?? ''), JSON.stringify(refusedTrusted.error))
+check('refused trusted input never touched the debugger', !dbgCalls.some((entry) => entry.method.startsWith('Input.')), JSON.stringify(dbgCalls))
+
+// The standing switch: on, and the debugger allowance comes with it.
+await popup('toggle-trusted-input', true)
+const switchState = await popup('status')
+check('the trusted-input switch reports on', switchState.trustedInputEnabled === true && switchState.devtoolsEnabled === true, JSON.stringify({ trustedInputEnabled: switchState.trustedInputEnabled, devtoolsEnabled: switchState.devtoolsEnabled }))
+check('turning trusted input on persists both switches', localStore.trustedInputEnabled === true && localStore.devtoolsEnabled === true, JSON.stringify(localStore))
+
+dbgCalls.length = 0
+const trustedClick = await call('browser_click', { index: 1 })
+check('the switch makes a click trusted without asking', trustedClick.ok === true, JSON.stringify(trustedClick.error))
+check('a trusted click dispatches real events through the debugger', /Clicked button "top bump"\. \(trusted input\)/.test(trustedClick.result?.text ?? '') && dbgCalls.some((entry) => entry.method === 'Input.dispatchMouseEvent' && entry.params?.type === 'mousePressed' && entry.params?.x === 120 && entry.params?.clickCount === 1), JSON.stringify(trustedClick.error ?? trustedClick.result?.text))
+check('a trusted click presses and releases exactly once', dbgCalls.filter((entry) => entry.method === 'Input.dispatchMouseEvent').length === 2 && dbgCalls.some((entry) => entry.method === 'Input.dispatchMouseEvent' && entry.params?.type === 'mouseReleased'), JSON.stringify(dbgCalls.filter((entry) => entry.method === 'Input.dispatchMouseEvent')))
+check('the content script only positioned the element', pageLog.filter((entry) => entry.action === 'click').at(-1)?.args?.trusted === true, JSON.stringify(pageLog.filter((entry) => entry.action === 'click').at(-1)?.args))
+check('the follow-up snapshot is silent', pageLog.filter((entry) => entry.action === 'wait').at(-1)?.args?.silent === true && !/Waited \d+ms/.test(trustedClick.result?.text ?? ''), JSON.stringify(pageLog.filter((entry) => entry.action === 'wait').at(-1)?.args))
+
+dbgCalls.length = 0
+const trustedType = await call('browser_type', { index: 3, text: 'hello' })
+check('a trusted type inserts text through the debugger', trustedType.ok === true && dbgCalls.some((entry) => entry.method === 'Input.insertText' && entry.params?.text === 'hello') && /Typed 5 char\(s\) into input "top name"\. \(trusted input\)/.test(trustedType.result?.text ?? ''), JSON.stringify(trustedType.error ?? trustedType.result?.text))
+
+dbgCalls.length = 0
+const trustedPress = await call('browser_press', { key: 'Enter', modifiers: ['ctrl'] })
+check('a trusted press dispatches real key events with modifiers', trustedPress.ok === true && dbgCalls.some((entry) => entry.method === 'Input.dispatchKeyEvent' && entry.params?.type === 'rawKeyDown' && entry.params?.key === 'Enter' && entry.params?.modifiers === 2), JSON.stringify(trustedPress.error ?? dbgCalls.filter((entry) => entry.method === 'Input.dispatchKeyEvent')))
+
+dbgCalls.length = 0
+const trustedScroll = await call('browser_scroll', { direction: 'bottom' })
+check('a trusted scroll wheels through the debugger', trustedScroll.ok === true && dbgCalls.some((entry) => entry.method === 'Input.dispatchMouseEvent' && entry.params?.type === 'mouseWheel' && entry.params?.deltaY > 0) && /Scrolled bottom\. \(trusted input\)/.test(trustedScroll.result?.text ?? ''), JSON.stringify(trustedScroll.error ?? trustedScroll.result?.text))
+
+const untrusted = await call('browser_click', { index: 1, trusted: false })
+check('a call can force synthetic events even with the switch on', untrusted.ok === true && !pageLog.filter((entry) => entry.action === 'click').at(-1)?.args?.trusted, JSON.stringify(pageLog.filter((entry) => entry.action === 'click').at(-1)?.args))
+
+// Turning developer tools off ends trusted input too: nothing stays attached
+// behind the user's back.
+await popup('toggle-devtools', false)
+const afterDevtoolsOff = await popup('status')
+check('turning developer tools off turns trusted input off', afterDevtoolsOff.trustedInputEnabled === false && afterDevtoolsOff.devtoolsEnabled === false && localStore.trustedInputEnabled === false, JSON.stringify({ status: afterDevtoolsOff.trustedInputEnabled, stored: localStore.trustedInputEnabled }))
 
 console.log(`\n${checks} checks, ${failures} failure(s)`)
 process.exit(failures === 0 ? 0 : 1)

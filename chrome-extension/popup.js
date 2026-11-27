@@ -19,7 +19,7 @@ const el = {
   devtools: document.getElementById('devtools'),
   approvals: document.getElementById('approvals'),
   devtoolsStatus: document.getElementById('devtools-status'),
-  devtoolsNote: document.getElementById('devtools-note'),
+  trustedInput: document.getElementById('trusted-input'),
 }
 
 let status = null
@@ -56,7 +56,7 @@ function render(next) {
     : `#${next.followed}${next.opened?.includes(next.followed) ? ' (opened by pi)' : ''}${next.followedBy ? ` by ${next.followedBy}` : ''}`
   el.opened.textContent = String((next.opened || []).length)
   el.control.checked = next.controlEnabled !== false
-  el.devtools.checked = next.devtoolsEnabled === true
+  el.trustedInput.checked = next.trustedInputEnabled === true
   renderApprovals(next.approvals || [])
   renderDevTools(next.devtools)
   el.hint.textContent = connected
@@ -173,6 +173,16 @@ el.devtools.addEventListener('change', async () => {
     el.hint.textContent = response.devtoolsEnabled
       ? 'pi may use developer tools without asking again: page scripts, element and CSS edits, captured network traffic.'
       : 'pi must ask before each developer-tools call, and any running debugger session was released.'
+  }
+})
+
+el.trustedInput.addEventListener('change', async () => {
+  const response = await send('toggle-trusted-input', el.trustedInput.checked)
+  if (response?.ok === true) {
+    if (response.trustedInputEnabled !== undefined) el.trustedInput.checked = response.trustedInputEnabled === true
+    el.hint.textContent = response.trustedInputEnabled
+      ? 'pi may send real keyboard and mouse input through the debugger: pages see it as trusted input.'
+      : 'pi sends synthetic page events again, which pages can tell from real input.'
   }
 })
 

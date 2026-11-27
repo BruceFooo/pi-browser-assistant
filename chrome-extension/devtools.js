@@ -17,8 +17,8 @@
 /** CDP protocol version requested from chrome.debugger. */
 const CDP_VERSION = '1.3'
 
-/** Domains enabled on attach. Network capture needs Page + Network; elements need DOM + CSS. */
-export const DEVTOOLS_DOMAINS = ['Page', 'DOM', 'CSS', 'Runtime', 'Network', 'Log']
+/** Domains enabled on attach. Network capture needs Page + Network; elements need DOM + CSS; trusted input needs Input. */
+export const DEVTOOLS_DOMAINS = ['Page', 'DOM', 'CSS', 'Runtime', 'Network', 'Log', 'Input']
 
 /** Default output budget for one developer-tools result. */
 export const DEFAULT_DEVTOOLS_OUTPUT_CHARS = 24000
@@ -84,7 +84,7 @@ export class DevToolsError extends Error {
  *   maxChars?: number,
  *   onStateChange?: (state: object) => void,
  * }} options - dependencies; debuggerApi and resolveTab are injected so the layer is testable.
- * @returns {{supported: () => boolean, state: () => object, handle: (name: string, args: object, tabArg?: number) => Promise<{text: string}>, releaseTab: (tabId: number) => void, revoke: () => Promise<void>, resume: () => void, prewarm: (tabId: number) => Promise<void>}} the layer.
+ * @returns {{supported: () => boolean, state: () => object, handle: (name: string, args: object, tabArg?: number) => Promise<{text: string}>, trustedInput: (tabId: number, url: string|undefined, payload: object) => Promise<{text: string}>, releaseTab: (tabId: number) => void, revoke: () => Promise<void>, resume: () => void, prewarm: (tabId: number) => Promise<void>}} the layer.
  */
 export function createDevToolsLayer(options) {
   const api = options.debuggerApi
@@ -825,10 +825,118 @@ export function createDevToolsLayer(options) {
     return { text: json ? JSON.stringify(JSON.parse(sliced), null, 2) : printable, truncated: decoded.length > BODY_CHAR_CAP, json }
   }
 
+  // ------------------------------------------------------------ trusted input
+
+  /**
+   * Translate the caller's modifier names into the CDP Input bitmask.
+   * @param {any} modifiers - the press payload's modifier names, as given.
+   * @returns {number} alt 1, ctrl 2, meta 4, shift 8, OR-ed together.
+   */
+  function modifierMask(modifiers) {
+    let mask = 0
+    for (const name of Array.isArray(modifiers) ? modifiers : []) {
+      const modifier = String(name ?? '').toLowerCase()
+      if (modifier === 'alt') mask |= 1
+      else if (modifier === 'ctrl' || modifier === 'control') mask |= 2
+      else if (modifier === 'meta' || modifier === 'command') mask |= 4
+      else if (modifier === 'shift') mask |= 8
+    }
+    return mask
+  }
+
+  /**
+   * Dispatch real input through the debugger. The content script resolved the
+   * element and said where to act; Input.* commands produce isTrusted events a
+   * page cannot tell from a human's input.
+   * @param {number} tabId - the tab to act on.
+   * @param {string|undefined} url - its URL, used for the chrome:// guard.
+   * @param {{kind: string}} payload - what the content script resolved (click, type, press or scroll).
+   * @returns {Promise<{text: string}>} what was dispatched.
+   */
+  async function trustedInput(tabId, url, payload) {
+    if (!supported()) fail('devtools-unavailable', 'This browser build has no chrome.debugger, so developer tools are unavailable.')
+    if (revoked) {
+      // Same gate as handle(): a per-call approval lets exactly one call past
+      // the setting-off gate; a second one has to be approved as well.
+      if (allowOnceGrants <= 0) fail('devtools-unavailable', 'The developer-tools session was revoked.')
+      allowOnceGrants -= 1
+    }
+    const session = await sessionFor(tabId, url)
+    const kind = payload?.kind
+    if (kind === 'click') return finish(await trustedClick(session, payload))
+    if (kind === 'type') return finish(await trustedType(session, payload))
+    if (kind === 'press') return finish(await trustedPress(session, payload))
+    if (kind === 'scroll') return finish(await trustedScroll(session, payload))
+    fail('bad-args', `Unknown trusted-input kind ${JSON.stringify(kind)}; expected click, type, press or scroll.`)
+  }
+
+  /**
+   * @param {object} session - the tab session.
+   * @param {object} payload - {x, y, button, clicks} from the content script.
+   * @returns {Promise<string>} what was dispatched.
+   */
+  async function trustedClick(session, payload) {
+    const x = numberOr(payload.x, 0)
+    const y = numberOr(payload.y, 0)
+    const button = payload.button === 'middle' || payload.button === 'right' ? payload.button : 'left'
+    const clicks = Math.max(1, Math.min(3, numberOr(payload.clicks, 1)))
+    const params = { x, y, button, clickCount: clicks }
+    await send(session.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...params })
+    await send(session.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...params })
+    return `trusted click dispatched (${button}, ${clicks} click(s)) at ${x},${y}`
+  }
+
+  /**
+   * @param {object} session - the tab session.
+   * @param {object} payload - {text}; the field was focused and its value selected content-side.
+   * @returns {Promise<string>} what was dispatched.
+   */
+  async function trustedType(session, payload) {
+    const text = String(payload.text ?? '')
+    await send(session.tabId, 'Input.insertText', { text })
+    return `trusted typing dispatched (${text.length} character(s))`
+  }
+
+  /**
+   * @param {object} session - the tab session.
+   * @param {object} payload - {key, code, vk, modifiers, repeat}.
+   * @returns {Promise<string>} what was dispatched.
+   */
+  async function trustedPress(session, payload) {
+    const key = String(payload.key ?? '')
+    const vk = numberOr(payload.vk, 0)
+    const mask = modifierMask(payload.modifiers)
+    const times = Math.max(1, Math.min(50, numberOr(payload.repeat, 1)))
+    // A printable character with no modifier beyond shift is typed as text so
+    // the page receives the character; every other key (Enter, arrows, chords)
+    // is a raw key event.
+    const typed = key.length === 1 && key.charCodeAt(0) >= 32 && (mask & ~8) === 0
+    const base = { key, code: String(payload.code ?? ''), windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: mask }
+    for (let i = 0; i < times; i += 1) {
+      await send(session.tabId, 'Input.dispatchKeyEvent', typed ? { type: 'keyDown', ...base, text: key, unmodifiedText: key } : { type: 'rawKeyDown', ...base })
+      await send(session.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+    }
+    const chord = Array.isArray(payload.modifiers) && payload.modifiers.length > 0 ? `${payload.modifiers.join('+')}+` : ''
+    return `trusted key press dispatched (${chord}${key}, ${times} time(s))`
+  }
+
+  /**
+   * @param {object} session - the tab session.
+   * @param {object} payload - {x, y, deltaX, deltaY, direction}.
+   * @returns {Promise<string>} what was dispatched.
+   */
+  async function trustedScroll(session, payload) {
+    const deltaX = numberOr(payload.deltaX, 0)
+    const deltaY = numberOr(payload.deltaY, 0)
+    await send(session.tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: numberOr(payload.x, 0), y: numberOr(payload.y, 0), deltaX, deltaY })
+    return `trusted scroll dispatched (${String(payload.direction ?? 'delta')}, deltaX ${deltaX}, deltaY ${deltaY})`
+  }
+
   return {
     supported,
     state,
     handle,
+    trustedInput,
     /**
      * Is a tab already under the debugger? Used to choose the quiet screenshot
      * path instead of activating a background tab.

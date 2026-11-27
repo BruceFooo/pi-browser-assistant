@@ -202,6 +202,10 @@ function answer(method, params, api) {
       if (request?.postData === undefined) throw new Error('No request data found for given requestId')
       return { postData: request.postData }
     }
+    case 'Input.dispatchMouseEvent':
+    case 'Input.dispatchKeyEvent':
+    case 'Input.insertText':
+      return {}
     default:
       throw new Error(`unhandled CDP method in the fake peer: ${method}`)
   }
@@ -442,6 +446,69 @@ check('about:blank is refused', undebuggableReason('about:blank') !== undefined)
   const unsupported = createDevToolsLayer({ debuggerApi: undefined, resolveTab: async () => target })
   const gone = await errorOf(unsupported.handle('browser_console_eval', { expression: '1' }))
   check('a browser without chrome.debugger says so', gone?.code === 'devtools-unavailable' && /no chrome.debugger/.test(gone.message), gone?.message)
+}
+
+{
+  const api = createFakeDebugger()
+  const layer = newLayer(api)
+  const url = 'https://app.example/reports'
+  const mouse = () => api.calls.filter((c) => c[0] === 'Input.dispatchMouseEvent')
+  const keys = () => api.calls.filter((c) => c[0] === 'Input.dispatchKeyEvent')
+
+  const noDebugger = createDevToolsLayer({ debuggerApi: undefined, resolveTab: async () => target })
+  const unsupported = await errorOf(noDebugger.trustedInput(31, url, { kind: 'click', x: 1, y: 2 }))
+  check('trusted input needs chrome.debugger', unsupported?.code === 'devtools-unavailable' && /no chrome.debugger/.test(unsupported.message), unsupported?.message)
+  const guarded = await errorOf(layer.trustedInput(31, 'chrome://extensions/', { kind: 'click', x: 1, y: 2 }))
+  check('trusted input refuses a chrome:// tab', guarded?.code === 'devtools-unavailable', guarded?.message)
+  check('trusted input attached nothing', api.attached.size === 0)
+
+  const clicked = await layer.trustedInput(31, url, { kind: 'click', x: 320, y: 240 })
+  contains('a default click is reported', clicked.text, 'trusted click dispatched (left, 1 click(s)) at 320,240')
+  check('the Input domain was enabled', api.enabled.has('Input.enable'))
+  let presses = mouse().filter((c) => c[2].type !== 'mouseWheel')
+  check('click presses then releases', presses.length === 2 && presses[0][2].type === 'mousePressed' && presses[1][2].type === 'mouseReleased', JSON.stringify(presses.map((c) => c[2].type)))
+  check('the default click is a single left click at the point', presses[0][2].button === 'left' && presses[0][2].clickCount === 1 && presses[0][2].x === 320 && presses[0][2].y === 240 && presses[1][2].button === 'left' && presses[1][2].clickCount === 1, JSON.stringify(presses[0][2]))
+
+  const doubled = await layer.trustedInput(31, url, { kind: 'click', x: 10, y: 20, button: 'middle', clicks: 2 })
+  contains('a modified click reports its button and count', doubled.text, 'trusted click dispatched (middle, 2 click(s)) at 10,20')
+  presses = mouse().filter((c) => c[2].type !== 'mouseWheel')
+  check('the button and click count reach CDP', presses[2][2].button === 'middle' && presses[2][2].clickCount === 2 && presses[3][2].button === 'middle' && presses[3][2].clickCount === 2, JSON.stringify(presses[2][2]))
+
+  const typed = await layer.trustedInput(31, url, { kind: 'type', text: 'hello' })
+  contains('typing is reported', typed.text, 'trusted typing dispatched')
+  const inserts = api.calls.filter((c) => c[0] === 'Input.insertText')
+  check('typing inserts the text once', inserts.length === 1 && inserts[0][2].text === 'hello', JSON.stringify(inserts.map((c) => c[2])))
+
+  const pressed = await layer.trustedInput(31, url, { kind: 'press', key: 'a', code: 'KeyA', vk: 65, modifiers: ['shift'], repeat: 2 })
+  contains('a key press is reported', pressed.text, 'trusted key press dispatched')
+  check('two presses dispatch four key events', keys().length === 4, String(keys().length))
+  const down = keys()[0][2]
+  check('a printable char is typed as text', down.type === 'keyDown' && down.text === 'a' && down.unmodifiedText === 'a', JSON.stringify(down))
+  check('the virtual key code and shift mask are sent', down.code === 'KeyA' && down.windowsVirtualKeyCode === 65 && down.nativeVirtualKeyCode === 65 && down.modifiers === 8, JSON.stringify(down))
+  check('each keyDown is followed by a keyUp', keys()[1][2].type === 'keyUp' && keys()[2][2].type === 'keyDown' && keys()[3][2].type === 'keyUp', JSON.stringify(keys().map((c) => c[2].type)))
+
+  const entered = await layer.trustedInput(31, url, { kind: 'press', key: 'Enter', code: 'Enter', vk: 13, modifiers: ['ctrl', 'alt'] })
+  const raw = keys().at(-2)[2]
+  check('a named key is a raw key event', raw.type === 'rawKeyDown' && raw.text === undefined, JSON.stringify(raw))
+  check('enter keeps its virtual key code', raw.key === 'Enter' && raw.windowsVirtualKeyCode === 13 && raw.nativeVirtualKeyCode === 13, JSON.stringify(raw))
+  check('ctrl and alt combine into mask 3', raw.modifiers === 3, String(raw.modifiers))
+
+  const scrolled = await layer.trustedInput(31, url, { kind: 'scroll', x: 400, y: 300, deltaX: 0, deltaY: 10000000, direction: 'bottom' })
+  const wheels = mouse().filter((c) => c[2].type === 'mouseWheel')
+  check('scroll dispatches one mouseWheel', wheels.length === 1 && wheels[0][2].x === 400 && wheels[0][2].y === 300 && wheels[0][2].deltaX === 0 && wheels[0][2].deltaY === 10000000, JSON.stringify(wheels.map((c) => c[2])))
+  contains('scroll reports the direction', scrolled.text, 'trusted scroll dispatched (bottom')
+
+  const unknown = await errorOf(layer.trustedInput(31, url, { kind: 'tap' }))
+  check('an unknown kind is a bad arg', unknown?.code === 'bad-args', unknown?.message)
+
+  await layer.revoke()
+  const refused = await errorOf(layer.trustedInput(31, url, { kind: 'type', text: 'x' }))
+  check('revoked trusted input is refused', refused?.code === 'devtools-unavailable' && /revoked/.test(refused.message), refused?.message)
+  layer.allowOnce()
+  const allowed = await layer.trustedInput(31, url, { kind: 'type', text: 'once' })
+  contains('an allowOnce grant lets one call through', allowed.text, 'trusted typing dispatched')
+  const refusedAgain = await errorOf(layer.trustedInput(31, url, { kind: 'type', text: 'x' }))
+  check('a second call after one grant is refused', refusedAgain?.code === 'devtools-unavailable', refusedAgain?.message)
 }
 
 console.log(`\n${checks} checks, ${failures} failures`)

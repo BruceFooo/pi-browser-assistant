@@ -170,6 +170,13 @@
         JavaScript in the page, and read captured network requests. While the
         debugger is attached, Chrome cannot open its own DevTools on the same tab.
       </p>
+      <label class="toggle"><input type="checkbox" id="trusted-input" /> trusted input (real keyboard/mouse events)</label>
+      <p class="hint">
+        Lets pi click, type and press keys as real input through the debugger,
+        so pages cannot tell it from yours. Needs allow developer tools on
+        (turning this on enables it too), and while the debugger is attached
+        Chrome shows its "started debugging this browser" banner.
+      </p>
       <div id="approvals"></div>
       <button id="devtools-status">Show what is captured</button>
       <p class="hint" id="devtools-note">

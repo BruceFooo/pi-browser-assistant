@@ -79,6 +79,16 @@ const server = createServer((req, res) => {
 })
 await new Promise((resolve) => server.listen(PORT, '127.0.0.1', resolve))
 
+const PORT2 = 47991
+// A second origin, so a genuinely cross-origin iframe can be tested.
+const xserver = createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+  res.end(`<!doctype html><html><head><title>PIBA cross-origin frame</title></head><body>
+<button id="xbtn" onclick="window.__xClicks=(window.__xClicks||0)+1">Cross button</button>
+</body></html>`)
+})
+await new Promise((resolve) => xserver.listen(PORT2, '127.0.0.1', resolve))
+
 // ------------------------------------------------------------------ chrome up
 
 async function freePort() {
@@ -366,16 +376,106 @@ check('top-frame index rejected inside the iframe', innerStale.ok === false && i
 await page(innerFrame2, 'type', { index: 1002, text: 'typed in frame', replace: true, generation: 1, base: 1001 })
 check('iframe input typed', (await dom(innerFrame2, 'document.getElementById("note").value')) === 'typed in frame', await dom(innerFrame2, 'document.getElementById("note").value'))
 
+
+// ---------------------------------------------------------- trusted payloads
+// args.trusted makes an interaction action stop after positioning and return
+// a payload for the background's devtools layer, dispatching nothing.
+
+const bumpsBeforeTrusted = await dom(topFrame, 'window.__bumps')
+const trustedClick = await page(topFrame, 'click', { selector: '#bump', trusted: true, generation: 1, base: 1 })
+const bumpsAfterTrusted = await dom(topFrame, 'window.__bumps')
+const bumpCenter = await dom(topFrame, '(() => { const r = document.getElementById("bump").getBoundingClientRect(); return Math.round(r.left + r.width / 2) + "," + Math.round(r.top + r.height / 2) })()')
+check('trusted click returns a payload and fires no page handler',
+  trustedClick.ok === true && trustedClick.trusted?.kind === 'click' && bumpsAfterTrusted === bumpsBeforeTrusted,
+  JSON.stringify(trustedClick).slice(0, 200))
+check('trusted click payload points at the element center',
+  trustedClick.trusted !== undefined && `${trustedClick.trusted.x},${trustedClick.trusted.y}` === String(bumpCenter),
+  `payload=${trustedClick.trusted?.x},${trustedClick.trusted?.y} expected=${bumpCenter}`)
+check('trusted click payload carries button, clicks, role and label',
+  trustedClick.trusted?.button === 'left' && trustedClick.trusted?.clicks === 1 && trustedClick.trusted?.role === 'button' && trustedClick.trusted?.label === 'Bump counter',
+  JSON.stringify(trustedClick.trusted))
+
+await dom(topFrame, 'document.getElementById("name").value = "old text"')
+const trustedType = await page(topFrame, 'type', { selector: '#name', text: 'new text', trusted: true, generation: 1, base: 1 })
+const nameSelection = await dom(topFrame, 'document.getElementById("name").selectionStart + "," + document.getElementById("name").selectionEnd')
+const nameValueAfterTrusted = await dom(topFrame, 'document.getElementById("name").value')
+check('trusted type returns a payload without touching the value',
+  trustedType.ok === true && trustedType.trusted?.kind === 'type' && trustedType.trusted?.text === 'new text' && nameValueAfterTrusted === 'old text',
+  JSON.stringify(trustedType).slice(0, 200))
+check('trusted type selected the existing value for insertText to replace', nameSelection === '0,8', `selection=${nameSelection}`)
+
+const trustedEdit = await page(topFrame, 'type', { selector: '#editor', text: 'replaced', trusted: true, generation: 1, base: 1 })
+const editorSelection = await dom(topFrame, 'String(getSelection())')
+check('trusted type selects all contenteditable content', editorSelection === 'editable area', `selection="${editorSelection}"`)
+
+const trustedEnter = await page(topFrame, 'press', { key: 'enter', trusted: true, generation: 1, base: 1 })
+check('trusted press maps Enter to key, code and vk',
+  trustedEnter.ok === true && trustedEnter.trusted?.kind === 'press' && trustedEnter.trusted?.key === 'Enter' && trustedEnter.trusted?.code === 'Enter' && trustedEnter.trusted?.vk === 13,
+  JSON.stringify(trustedEnter).slice(0, 200))
+const trustedA = await page(topFrame, 'press', { key: 'a', modifiers: ['shift'], repeat: 3, trusted: true, generation: 1, base: 1 })
+check('trusted press maps a with modifiers and repeat',
+  trustedA.trusted?.key === 'a' && trustedA.trusted?.code === 'KeyA' && trustedA.trusted?.vk === 65 && trustedA.trusted?.modifiers?.[0] === 'shift' && trustedA.trusted?.repeat === 3,
+  JSON.stringify(trustedA.trusted))
+
+const scrollYBeforeTrusted = await dom(topFrame, 'Math.round(window.scrollY)')
+const trustedDown = await page(topFrame, 'scroll', { direction: 'down', trusted: true, generation: 1, base: 1 })
+const trustedUpTop = await page(topFrame, 'scroll', { direction: 'top', trusted: true, generation: 1, base: 1 })
+const viewportCenter = await dom(topFrame, 'Math.round(innerWidth / 2) + "," + Math.round(innerHeight / 2)')
+const scrollYAfterTrusted = await dom(topFrame, 'Math.round(window.scrollY)')
+check('trusted scroll returns viewport-center coordinates with a positive down delta',
+  trustedDown.ok === true && trustedDown.trusted?.kind === 'scroll' && `${trustedDown.trusted?.x},${trustedDown.trusted?.y}` === String(viewportCenter) && trustedDown.trusted?.deltaX === 0 && trustedDown.trusted?.deltaY > 0,
+  JSON.stringify(trustedDown).slice(0, 200))
+check('trusted scroll top asks for a full-page jump up',
+  trustedUpTop.trusted?.deltaY === -10000000 && trustedUpTop.trusted?.direction === 'top',
+  JSON.stringify(trustedUpTop.trusted))
+check('trusted scroll never scrolls the page itself', scrollYBeforeTrusted === scrollYAfterTrusted, `before=${scrollYBeforeTrusted} after=${scrollYAfterTrusted}`)
+
+const innerClicksBeforeTrusted = await dom(innerFrame2, 'window.__innerClicks')
+const innerTrusted = await page(innerFrame2, 'click', { selector: '#inner', trusted: true, generation: 1, base: 1001 })
+const innerClicksAfterTrusted = await dom(innerFrame2, 'window.__innerClicks')
+const innerExpected = await dom(topFrame, '(() => { const fr = document.getElementById("fr"); const r = fr.getBoundingClientRect(); const b = fr.contentDocument.getElementById("inner").getBoundingClientRect(); return Math.round(r.left + fr.clientLeft + b.left + b.width / 2) + "," + Math.round(r.top + fr.clientTop + b.top + b.height / 2) })()')
+check('trusted click inside an iframe adds the accumulated frame offset',
+  innerTrusted.ok === true && innerClicksAfterTrusted === innerClicksBeforeTrusted
+    && `${innerTrusted.trusted?.x},${innerTrusted.trusted?.y}` === String(innerExpected),
+  `payload=${innerTrusted.trusted?.x},${innerTrusted.trusted?.y} expected=${innerExpected}`)
+
+await dom(topFrame, `document.body.insertAdjacentHTML("beforeend", '<iframe id="xfr" src="http://127.0.0.1:${PORT2}/" style="width:200px;height:80px"></iframe>')`)
+let xFrame = null
+for (let i = 0; i < 40 && xFrame === null; i += 1) {
+  await sleep(250)
+  const tree = await cdp('Page.getFrameTree')
+  const frames = []
+  const walk = (node) => {
+    frames.push(node.frame)
+    for (const child of node.childFrames ?? []) walk(child)
+  }
+  if (tree.result?.frameTree) walk(tree.result.frameTree)
+  xFrame = frames.find((frame) => frame.url?.startsWith(`http://127.0.0.1:${PORT2}/`)) ?? null
+}
+check('cross-origin iframe loaded', xFrame !== null, 'no frame from the second origin arrived')
+if (xFrame !== null) {
+  const xTrusted = await page(xFrame, 'click', { selector: '#xbtn', trusted: true, generation: 0, base: 1 })
+  check('trusted input refuses a cross-origin frame',
+    xTrusted.ok === false && xTrusted.error?.code === 'trusted-input-unavailable' && /cross-origin/.test(xTrusted.error?.message ?? ''),
+    JSON.stringify(xTrusted).slice(0, 200))
+  check('refused trusted click fired nothing in the cross-origin frame',
+    (await dom(xFrame, 'window.__xClicks')) === undefined, String(await dom(xFrame, 'window.__xClicks')))
+}
 // ------------------------------------------------------------------ wait/ping
 
 const waited = await page(topFrame, 'wait', { ms: 30, generation: 1, base: 1 })
 check('wait returns a snapshot', waited.ok === true && /Title: PIBA content page/.test(String(waited.text)), JSON.stringify(waited).slice(0, 120))
+const silentWait = await page(topFrame, 'wait', { ms: 30, silent: true, generation: 1, base: 1 })
+check('wait with silent returns the snapshot without the Waited prefix',
+  silentWait.ok === true && /^Title: PIBA content page/.test(String(silentWait.text)) && !String(silentWait.text).includes('Waited'),
+  JSON.stringify(silentWait).slice(0, 120))
 const badAction = await page(topFrame, 'frobnicate', {})
 check('unknown page action reported', badAction.ok === false && /unsupported page action/.test(badAction.error?.message ?? ''), JSON.stringify(badAction.error))
 
 ws.close()
 chrome.kill()
 server.close()
+xserver.close()
 await sleep(500)
 if (chromeLog) console.log('chrome stderr:', chromeLog.slice(-500))
 console.log(`\n${checks} checks, ${failures} failure(s)`)

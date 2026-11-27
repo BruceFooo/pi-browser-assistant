@@ -26,7 +26,7 @@ const el = {
 }
 
 const inDevtools = typeof chrome.devtools !== 'undefined' && !!chrome.devtools.inspectedWindow
-let state = { connected: false, piCount: 0, piSessions: [], followedBy: null, lastError: null, controlEnabled: true, devtoolsEnabled: false, devtools: null, approvals: [], followed: null, opened: [], captureEnabled: false, captureTab: null, tools: [] }
+let state = { connected: false, piCount: 0, piSessions: [], followedBy: null, lastError: null, controlEnabled: true, devtoolsEnabled: false, trustedInputEnabled: false, devtools: null, approvals: [], followed: null, opened: [], captureEnabled: false, captureTab: null, tools: [] }
 
 /**
  * The tool list the panel offers as a dropdown. pi reports its real list in the
@@ -92,7 +92,8 @@ function renderStatus() {
       : 'connected to pi')
     : 'not connected to pi'
   const dt = document.querySelector('button[data-action="toggle-devtools"]')
-  if (dt !== null) dt.textContent = `Allow developer tools: ${state.devtoolsEnabled === true ? 'on' : 'off'}`
+  const ti = document.querySelector('button[data-action="toggle-trusted-input"]')
+  if (ti !== null) ti.textContent = `Allow trusted input: ${state.trustedInputEnabled === true ? 'on' : 'off'}`
   renderApprovals(state.approvals ?? [])
   const toggle = document.querySelector('button[data-action="toggle"]')
   if (toggle !== null) toggle.textContent = `Allow control: ${state.controlEnabled ? 'on' : 'off'}`
@@ -106,6 +107,9 @@ function renderStatus() {
     ['developer tools', state.devtoolsEnabled === true
       ? 'allowed without asking'
       : 'ask for each call'],
+    ['trusted input', state.trustedInputEnabled === true
+      ? 'real keyboard/mouse events through the debugger'
+      : 'synthetic page events'],
     ['debugger', describeCapture(state.devtools)],
     ['network capture', state.captureEnabled === true
       ? `on: tab #${state.captureTab} (attached, recording)`
@@ -242,7 +246,7 @@ document.querySelectorAll('button[data-action]').forEach((button) => {
     const payload = { piba: 'popup', action }
     if (action === 'follow') payload.value = await activeTabId()
     if (action === 'toggle') payload.value = state.controlEnabled !== true
-    if (action === 'toggle-devtools') payload.value = state.devtoolsEnabled !== true
+    if (action === 'toggle-trusted-input') payload.value = state.trustedInputEnabled !== true
     const answer = await ask(payload)
     if (action === 'log' || action === 'diagnose') await refreshLog()
     if (action === 'copyLog') {

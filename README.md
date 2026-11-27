@@ -9,7 +9,7 @@ Chrome/Edge browser:
 | --- | --- | --- |
 | pi side | `~/.pi/agent/extensions/pi-browser-assistant/` | pi extension: a shared browser link (`src/bridge.ts` over the broker) + 29 `browser_*` tools + `/piba` command |
 | middle layer | `src/broker.ts` (`npm run broker`, or `service/piba-broker.xml`) | `piba-broker`: keeps the one browser link and multiplexes every pi onto it |
-| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.7.1 |
+| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.8.0 |
 
 The pi side starts automatically with pi. The browser side you install once by hand —
 see [INSTALL.md](INSTALL.md).
@@ -75,6 +75,9 @@ pi (browser_snapshot …)                          Chrome
 4. Only if you want pi to inspect elements, CSS, network and run page JavaScript through
    the DevTools protocol: turn **Allow developer tools** on in the popup or the side
    panel. Leave it off and each such call asks for your approval in the panel instead.
+   The popup and the side panel also have a **Trusted input** switch: it routes the four
+   interaction tools' clicks, typing and scrolling through the debugger as real
+   (`isTrusted: true`) events. It requires **Allow developer tools** and is off by default.
    After any upgrade of these files, press the Reload (↻) button on the extension card at
    `chrome://extensions` — an already-loaded copy keeps the old code and the old
    permissions.
@@ -105,7 +108,7 @@ src/session-link.ts (673 ln) the pi half of the shared link: dial the broker, re
                              key, keep the socket in a process-global slot
 src/broker.ts    (882 ln)    piba-broker: one extension link, N pi sessions, tab-scoped
                              serialization, session roster
-src/tools.ts      (460 ln)   the browser_* tools
+src/tools.ts      (466 ln)   the browser_* tools
 src/index.ts      (194 ln)   wiring: session key for attribution, link start, /piba command
 service/piba-broker.xml      WinSW unit that keeps the broker running at boot
 chrome-extension/manifest.json  MV3, Chrome >= 116
@@ -134,6 +137,8 @@ Reading: `browser_snapshot` (structured page + element list), `browser_get_text`
 (a selector or the whole page), `browser_screenshot`, `browser_list_tabs`.
 Acting: `browser_click`, `browser_type`, `browser_press`, `browser_scroll`,
 `browser_wait`, `browser_eval`.
+The four interaction tools also take a `trusted` parameter: `trusted: true` sends real
+(`isTrusted: true`) input through the debugger — see “Trusted input”.
 Tabs: `browser_navigate`, `browser_open_tab`, `browser_follow_tab`,
 `browser_close_tab`, `browser_back`, `browser_forward`, `browser_reload`.
 Network: `browser_watch_network` (the same thing the side-panel capture switch does —
@@ -257,6 +262,26 @@ The other developer-tools tools (`browser_console_eval`, `browser_console_logs`,
 `browser_devtools_list_requests`, `browser_devtools_get_request`,
 `browser_devtools_request_body`) appear in pi's tool list only after pi restarts,
 because tools are registered at startup.
+
+## Trusted input (real events for pages that check)
+
+`browser_click`, `browser_type`, `browser_press` and `browser_scroll` normally dispatch
+synthetic events from the content script, and a page can tell: synthetic events carry
+`isTrusted: false`, which is exactly what the bot checks on some sites reject. The popup
+and the side panel have a **Trusted input** switch, and each of the four tools takes a
+per-call `trusted` parameter that overrides the switch for that call (`trusted: true`
+forces real input, `trusted: false` forces synthetic input even with the switch on):
+
+- switch on (or `trusted: true`): the input goes through the DevTools protocol
+  (`chrome.debugger` → `Input.*`) and lands as real events with `isTrusted: true` — the
+  bot checks that reject synthetic input pass;
+- like every debugger call it needs the **Allow developer tools** allowance: with that
+  switch off, pi has to ask you once in the panel;
+- while the debugger is attached, Chrome shows its "started debugging this browser"
+  banner on the tab; the session stays attached for further trusted input and
+  developer tools, and detaches when you turn both switches off;
+- everything is off by default: with no switch on and no `trusted` passed, the extension
+  stays fully quiet — no debugger, no banner.
 
 ## Keeping the network log of a tab (the capture switch)
 

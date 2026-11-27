@@ -8,7 +8,7 @@ pi Browser Assistant（piba）让你的 pi 编码代理（以及任何本机 age
 | --- | --- | --- |
 | pi 侧 | `~/.pi/agent/extensions/pi-browser-assistant/` | pi 扩展：一条共享浏览器链路（`src/bridge.ts` 走 broker）+ 29 个 `browser_*` 工具 + `/piba` 命令 |
 | 中转层 | `src/broker.ts`（`npm run broker` 或 `service/piba-broker.xml`） | `piba-broker`：持有全机唯一的浏览器链路，把所有 pi 会话多路复用到它上面 |
-| 浏览器侧 | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 扩展 **pi Browser Assistant** v0.7.1 |
+| 浏览器侧 | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 扩展 **pi Browser Assistant** v0.8.0 |
 
 pi 侧随 pi 自动启动；浏览器侧手动安装一次，见 [INSTALL.zh-CN.md](INSTALL.zh-CN.md)（英文版 [INSTALL.md](INSTALL.md)）。
 
@@ -64,6 +64,7 @@ pi (browser_snapshot …)                          Chrome
 2. **浏览器侧**：`chrome://extensions` → 开发者模式 → 加载已解压的扩展程序 → 选 `chrome-extension/` 子目录。
 3. 打开任意页面，点扩展图标，开 **Control**。`/piba` 应显示 `connected`。
 4. 需要 pi 检查元素/CSS/网络/在页面里跑 JS 时，在弹窗或侧边面板开 **Allow developer tools**。
+   弹窗和侧边面板还有 **Trusted input（真实输入）** 开关：让四个交互工具的点击、输入、滚动走调试器发真实（`isTrusted: true`）事件。它也需要 **Allow developer tools**，默认关。
 5. **broker**：`piba-broker` 是硬依赖——`npm run broker` 手动跑，或用 WinSW 装成 Windows 服务（`service\piba-broker.exe install`）。二进制从 [WinSW releases](https://github.com/winsw/winsw/releases) 下载；配置模板见 `service/piba-broker.example.xml`。
 
 其余零配置：扩展自己探测 47860-47867 端口、读 `GET /piba/config`，在 offscreen 文档里保住链路，约每 20 秒重试，broker 重启后自动找回。运行中的 broker 在 `~/.pi/agent/pi-browser-assistant/broker.json` 里自我宣告，并在 47870 端口应答 `GET /piba/health`——pi 就这样加入共享链路，而不是各自占一个浏览器。
@@ -81,7 +82,7 @@ src/session-link.ts (673 行) 共享链路的 pi 侧一半：拨号 broker、注
                              把 socket 放进进程级全局槽位
 src/broker.ts    (882 行)    piba-broker：一条扩展链路、N 个 pi 会话、按 tab 的串行化、
                              会话名册
-src/tools.ts      (460 行)   browser_* 工具
+src/tools.ts      (466 行)   browser_* 工具
 src/index.ts      (194 行)   接线：会话 key、链路启动、/piba 命令
 service/piba-broker.xml      WinSW 服务单元（模板：piba-broker.example.xml）
 chrome-extension/manifest.json  MV3, Chrome >= 116
@@ -108,6 +109,7 @@ scripts/                    验证测试（见"测试"）
 
 读：`browser_snapshot`（结构化页面 + 元素列表）、`browser_get_text`（某个选择器或整页）、`browser_screenshot`、`browser_list_tabs`。
 操作：`browser_click`、`browser_type`、`browser_press`、`browser_scroll`、`browser_wait`、`browser_eval`。
+四个交互工具还有 `trusted` 参数：`trusted: true` 走调试器派发真实（`isTrusted: true`）事件——见“真实输入”。
 标签页：`browser_navigate`、`browser_open_tab`、`browser_follow_tab`、`browser_close_tab`、`browser_back`、`browser_forward`、`browser_reload`。
 网络：`browser_watch_network`（与侧边面板抓包开关是同一件事——`{on: true}` 记录你眼前的标签页，`{on: true, tab: N}` 记录你指定的标签页，`{on: false}` 停止）、`browser_devtools_network` / `_list_requests` / `_get_request` / `_request_body`。
 开发工具（需要开关，见"在页面里跑 JavaScript"）：`browser_console_eval`、`browser_console_logs`、`browser_console_release`、`browser_devtools_elements`、`browser_devtools_set_element_style`、`browser_devtools_set_element_attribute`。
@@ -165,6 +167,15 @@ chrome-extension://<uuid>/"
 调试器挂在 tab 上时 Chrome 自己的 DevTools 打不开这个 tab；调用一结束扩展立刻分离。
 
 其余开发者工具工具（`browser_console_eval`、`browser_console_logs`、`browser_devtools_elements`、`browser_devtools_set_element_style`、`browser_devtools_set_element_attribute`、`browser_devtools_network`、`browser_devtools_list_requests`、`browser_devtools_get_request`、`browser_devtools_request_body`）要 pi 重启后才出现在工具列表里，因为工具是启动时注册的。
+
+## 真实输入（为查 bot 的页面准备）
+
+`browser_click`、`browser_type`、`browser_press`、`browser_scroll` 平时由 content script 派发合成事件，页面看得出来：合成事件带 `isTrusted: false`，一些站点过滤 bot 靠的正是这个。弹窗和侧边面板有 **Trusted input（真实输入）** 开关，四个工具各自还有按次调用的 `trusted` 参数覆盖开关（`trusted: true` 强制真实输入；开关开着时 `trusted: false` 也强制合成输入）：
+
+- 开关开着（或 `trusted: true`）：输入走 DevTools 协议（`chrome.debugger` → `Input.*`），以 `isTrusted: true` 的真实事件落地——拒绝合成输入的 bot 检查过得去；
+- 和每个调试器调用一样需要 **Allow developer tools** 授权：那个开关关着时 pi 得在面板问一次；
+- 调试器挂着时 Chrome 会在标签页顶上显示“started debugging this browser”横幅；会话保持挂着以便后续真实输入和开发者工具，两个开关都关掉才会分离；
+- 一切默认关：不开开关、不传 `trusted`，扩展完全安静——不挂调试器、没有横幅。
 
 ## 持续记录一个标签页的网络（抓包开关）
 

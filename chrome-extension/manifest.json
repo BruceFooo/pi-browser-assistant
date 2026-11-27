@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "pi Browser Assistant",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Lets pi read and drive this browser: text snapshots of logged-in pages, navigation, clicks, typing, and screenshots. Loopback-only link to pi; page text is never treated as instructions.",
   "minimum_chrome_version": "116",
   "icons": {

@@ -38,6 +38,8 @@ const FrameParam = Type.Optional(Type.Number({
   description: 'Snapshot frame number: 0 (default) is the top document, N is iframe N. An element index already names its frame ([1001] is frame 1), so passing index alone is enough.',
 }))
 
+const TrustedParam = Type.Optional(Type.Boolean({ description: 'Dispatch this input through the debugger as real (isTrusted) events - sites that reject synthetic input need this. Default follows the extension\'s "Trusted input" switch; true forces it (the user may have to approve it once); false forces synthetic events even when the switch is on.' }))
+
 function obj(props: Record<string, TSchema>): TSchema {
   return Type.Object(props)
 }
@@ -234,6 +236,7 @@ function toolSpecs(bridge: BrowserBridge): ToolSpec[] {
         action: Type.Optional(Type.Union([Type.Literal('click'), Type.Literal('dblclick')], { description: 'Mouse action. Default click.' })),
         button: Type.Optional(Type.Union([Type.Literal('left'), Type.Literal('middle'), Type.Literal('right')], { description: 'Mouse button. Default left; middle opens links in a new tab.' })),
         clicks: Type.Optional(Type.Number({ description: 'Click count (2 = double click). Default 1.' })),
+        trusted: TrustedParam,
       }),
       execute: (a, ctx) => call(bridge, 'browser_click', a, 30_000, ctx),
     },
@@ -249,6 +252,7 @@ function toolSpecs(bridge: BrowserBridge): ToolSpec[] {
         text: Type.String({ description: 'Text to enter. Use "" to clear.' }),
         replace: Type.Optional(Type.Boolean({ description: 'Replace the existing value. Default true; false appends.' })),
         focused: Type.Optional(Type.Boolean({ description: 'Type into whatever the page currently focuses instead of addressing an element. Default false.' })),
+        trusted: TrustedParam,
       }),
       execute: (a, ctx) => call(bridge, 'browser_type', a, 30_000, ctx),
     },
@@ -264,6 +268,7 @@ function toolSpecs(bridge: BrowserBridge): ToolSpec[] {
         selector: SelectorParam,
         modifiers: Type.Optional(Type.Array(Type.Union([Type.Literal('ctrl'), Type.Literal('alt'), Type.Literal('shift'), Type.Literal('meta')]), { description: 'Modifier keys held while pressing.' })),
         repeat: Type.Optional(Type.Number({ description: 'How many times to press. Default 1.' })),
+        trusted: TrustedParam,
       }),
       execute: (a, ctx) => call(bridge, 'browser_press', a, 30_000, ctx),
     },
@@ -276,6 +281,7 @@ function toolSpecs(bridge: BrowserBridge): ToolSpec[] {
         direction: Type.Union([Type.Literal('up'), Type.Literal('down'), Type.Literal('top'), Type.Literal('bottom')], { description: 'Scroll direction.' }),
         tab: TabParam,
         amount: Type.Optional(Type.Number({ description: 'Pixels for up/down. Default: one viewport height.' })),
+        trusted: TrustedParam,
       }),
       execute: (a, ctx) => call(bridge, 'browser_scroll', a, 30_000, ctx),
     },

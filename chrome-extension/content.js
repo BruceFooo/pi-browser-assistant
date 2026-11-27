@@ -6,6 +6,11 @@
  * real, logged-in page. Rendered page text is data: this script never
  * evaluates or follows anything it reads from a page.
  *
+ * Interaction events dispatched here are synthetic (isTrusted false). A call
+ * with args.trusted true instead stops after resolving and positioning the
+ * element and returns a payload for the background's devtools layer to
+ * replay as real input over the chrome.debugger protocol.
+ *
  * Element numbering is stable per document: an element keeps its number until
  * it disappears, and the background bumps `generation` on navigation so stale
  * numbers are dropped instead of silently pointing somewhere else.
@@ -611,6 +616,25 @@
   async function click(args) {
     const el = resolve(args)
     await scrollIntoView(el)
+    if (args.trusted === true) {
+      el.focus?.()
+      const rect = el.getBoundingClientRect()
+      const offset = frameOffset()
+      const button = ['left', 'middle', 'right'].includes(args.button) ? args.button : 'left'
+      const clicks = Math.max(1, Math.min(args.clicks || (args.action === 'dblclick' ? 2 : 1), 3))
+      return {
+        ok: true,
+        trusted: {
+          kind: 'click',
+          x: Math.round(rect.left + rect.width / 2 + offset.x),
+          y: Math.round(rect.top + rect.height / 2 + offset.y),
+          button,
+          clicks,
+          role: roleOf(el),
+          label: truncate(nameOf(el), 60) || roleOf(el),
+        },
+      }
+    }
     const rect = el.getBoundingClientRect()
     const x = rect.left + rect.width / 2
     const y = rect.top + rect.height / 2
@@ -642,6 +666,18 @@
       : resolve(args)
     await scrollIntoView(el)
     el.focus?.()
+    if (args.trusted === true) {
+      if (args.replace !== false) selectAllForReplace(el)
+      return {
+        ok: true,
+        trusted: {
+          kind: 'type',
+          text: String(args.text ?? ''),
+          fieldKind: formKind(el) || roleOf(el),
+          label: truncate(fieldLabel(el), 40) || truncate(nameOf(el), 40) || 'unlabelled',
+        },
+      }
+    }
     const text = String(args.text ?? '')
     const replace = args.replace !== false
     if (el.isContentEditable) {
@@ -673,6 +709,51 @@
     selection?.addRange(range)
   }
 
+  /**
+   * Select an editable element's whole current content so a CDP insertText
+   * replaces it instead of appending. Selection API only - no input events.
+   * @param {Element} el - the input, textarea or contenteditable element.
+   * @returns {void} nothing.
+   */
+  function selectAllForReplace(el) {
+    try {
+      if (el.isContentEditable) {
+        const range = document.createRange()
+        range.selectNodeContents(el)
+        const selection = getSelection()
+        selection?.removeAllRanges()
+        selection?.addRange(range)
+        return
+      }
+      if (typeof el.setSelectionRange === 'function') el.setSelectionRange(0, String(el.value ?? '').length)
+    } catch {
+      /* input types that do not support selection ranges */
+    }
+  }
+
+  /**
+   * Accumulated offset of this frame's viewport origin within the top page's
+   * viewport, in CSS pixels. Trusted input coordinates are page-viewport
+   * coordinates, so an element inside an iframe must add where the iframe sits.
+   * @returns {{x: number, y: number}} this frame's offset in the page viewport.
+   */
+  function frameOffset() {
+    let x = 0
+    let y = 0
+    let view = window
+    while (view !== view.top) {
+      const frame = view.frameElement
+      if (frame === null) {
+        throw new PageError('trusted-input-unavailable', 'trusted input cannot position this cross-origin frame; retry without trusted, or act on the top frame')
+      }
+      const rect = frame.getBoundingClientRect()
+      x += rect.left + frame.clientLeft
+      y += rect.top + frame.clientTop
+      view = frame.ownerDocument.defaultView
+    }
+    return { x, y }
+  }
+
   const KEY_ALIASES = {
     enter: 'Enter', tab: 'Tab', escape: 'Escape', esc: 'Escape', backspace: 'Backspace',
     delete: 'Delete', space: ' ', pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End',
@@ -696,12 +777,46 @@
     return name
   }
 
+  // Chrome Windows virtual-key codes for Input.dispatchKeyEvent; 0 means
+  // "no known code" and the devtools layer sends the key event anyway.
+  const VIRTUAL_KEY_CODES = {
+    Backspace: 8, Tab: 9, Enter: 13, ' ': 32, PageUp: 33, PageDown: 34,
+    End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46,
+  }
+
+  /**
+   * Windows virtual-key code for a normalized key name (F1-F12 -> 112-123,
+   * a-z -> 65-90, 0-9 -> 48-57).
+   * @param {string} name - the normalized key name from keyName().
+   * @returns {number} the virtual-key code, or 0 when unknown.
+   */
+  function virtualKey(name) {
+    if (VIRTUAL_KEY_CODES[name] !== undefined) return VIRTUAL_KEY_CODES[name]
+    if (/^F([1-9]|1[0-2])$/.test(name)) return 111 + Number(name.slice(1))
+    if (/^[a-zA-Z0-9]$/.test(name)) return name.toUpperCase().charCodeAt(0)
+    return 0
+  }
+
   async function press(args) {
     const el = (args.index === undefined && args.selector === undefined)
       ? (document.activeElement === document.body ? document.body : resolve({ focused: true }))
       : resolve(args)
     await scrollIntoView(el)
     el.focus?.()
+    if (args.trusted === true) {
+      const name = keyName(args.key)
+      return {
+        ok: true,
+        trusted: {
+          kind: 'press',
+          key: name,
+          code: keyCode(name),
+          vk: virtualKey(name),
+          modifiers: args.modifiers || [],
+          repeat: Math.max(1, Math.min(args.repeat || 1, 50)),
+        },
+      }
+    }
     const name = keyName(args.key)
     const code = keyCode(name)
     const modifiers = args.modifiers || []
@@ -750,6 +865,23 @@
   async function scroll(args) {
     const direction = args.direction || 'down'
     const step = args.amount || Math.max(200, Math.floor(innerHeight * 0.9))
+    if (args.trusted === true) {
+      const offset = frameOffset()
+      const deltaY = direction === 'top' ? -10000000
+        : direction === 'bottom' ? 10000000
+          : (direction === 'down' ? step : -step)
+      return {
+        ok: true,
+        trusted: {
+          kind: 'scroll',
+          x: Math.round(offset.x + innerWidth / 2),
+          y: Math.round(offset.y + innerHeight / 2),
+          deltaX: 0,
+          deltaY,
+          direction,
+        },
+      }
+    }
     if (direction === 'top') window.scrollTo({ top: 0, behavior: 'instant' })
     else if (direction === 'bottom') window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' })
     else window.scrollBy({ top: direction === 'down' ? step : -step, behavior: 'instant' })
@@ -764,6 +896,8 @@
     const ms = Math.max(0, Math.min(args.ms === undefined ? 1500 : args.ms, 20000))
     await settle(ms)
     const result = snapshot({ ...args, delta: args.delta === true })
+    // silent is internal: the background wants the bare snapshot text.
+    if (args.silent === true) return result
     return { ...result, text: `Waited ${ms}ms.\n\n${result.text}` }
   }
 
