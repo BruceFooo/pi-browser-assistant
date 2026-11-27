@@ -355,11 +355,3 @@ export class BrowserBridge {
     }
   }
 }
-
-/** Name the browser for the status line. */
-export function describeBridge(bridge: BrowserBridge): string {
-  const info = bridge.status.extension
-  const browser = info?.browser && info.browser.length > 0 ? info.browser : 'browser'
-  const version = info?.version ? ` ${info.version}` : ''
-  return `${browser}${version}`
-}

@@ -268,9 +268,9 @@ export class SessionLink {
 
   /**
    * Open (or join an in-flight attempt at) the link.
-   * @param opts.retry - keep retrying in the background after a failed attempt, so
-   * a pi that loaded while the broker was restarting still gets a browser a few
-   * seconds later instead of falling back to a second direct link forever.
+   * @param opts.retry - keep retrying in the background after a failed attempt, so a
+   * pi that loaded while the broker was restarting gets a browser a few seconds later.
+   * There is no second link to fall back to: the broker is a hard dependency (ADR-0001).
    * @returns true if the link is registered by the time the promise resolves.
    */
   async start(opts: { retry?: boolean } = {}): Promise<boolean> {

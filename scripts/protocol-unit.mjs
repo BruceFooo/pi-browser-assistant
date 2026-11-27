@@ -8,7 +8,7 @@
 //    case → broker 回 {t:'error', code:'bad-args', message:'unrecognised frame'} →
 //    offscreen.js:352 把它 report 成状态里的错误 → 面板上出现「browser 插件报错/断开」，
 //    而链路其实是好的。
-// broker-unit / multi-session-unit 都用裸 WS 客户端直连 broker，绕过了这两个解析器，
+// broker-unit / shared-browser-unit 都用裸 WS 客户端直连 broker，绕过了这两个解析器，
 // 所以它们全绿也照样把这两条放上线了 —— 这个文件就是补那一类。
 //
 // 用法：node --experimental-strip-types scripts/protocol-unit.mjs
@@ -27,14 +27,14 @@ function check(name, ok, detail = '') {
 // ---- 1. 具体帧形状 ----
 // 会话侧：broker → pi（SessionLink 解析），以及 pi → broker（broker 解析同一个函数）。
 const SESSION_FRAMES = [
-	{ t: 'register.ok', sessionKey: 'k1', extensionLinked: true, leftover: 0 },
+	{ t: 'register.ok', sessionKey: 'k1', extensionLinked: true },
 	{ t: 'register.ok', sessionKey: 'k1', extensionLinked: false },
 	{ t: 'register.reject', code: 'not-allowed', message: 'token 不对' },
 	{ t: 'error', code: 'bad-args', message: 'unrecognised frame' },
 	{ t: 'tool.result', id: 7, content: [{ type: 'text', text: 'ok' }] },
 	{ t: 'event', type: 'extension.linked', detail: 'Chrome 1.5.0' },
-	{ t: 'event', type: 'session.migrate', detail: { from: 'k0', to: 'k1', close: [1, 2] } },
-	{ t: 'sessions', sessions: [{ key: 'k1', label: 'pi', tabCount: 3 }] },
+	{ t: 'event', type: 'extension.unlinked', detail: 'closed' },
+	{ t: 'sessions', extensionLinked: true, bridgePort: 47861, sessions: [{ key: 'k1', label: 'pi', pid: 1 }] },
 	{ t: 'pong' },
 	{ t: 'register', key: 'k1', token: 't1', label: 'pi', pid: 1, tools: ['browser_navigate'] },
 	{ t: 'tool.call', id: 7, name: 'browser_list_tabs', args: {} },
@@ -65,6 +65,12 @@ check('缺 sessionKey 的 register.ok 仍然被拒', parseSessionFrame(JSON.stri
 check('缺 code 的 register.reject 仍然被拒', parseSessionFrame(JSON.stringify({ t: 'register.reject', message: 'x' })) === null)
 check('缺 token 的 hello 仍然被拒', parseFrame(JSON.stringify({ t: 'hello', info: {} })) === null)
 check('未知 t 仍然返回 null', parseSessionFrame(JSON.stringify({ t: 'not.a.frame' })) === null)
+// sessions 帧曾经有两种形状：发给 pi 是结构化清单，发给扩展是一个 JSON 字符串。
+// 现在 pi 侧只认结构化那一种：旧版发来的字符串帧必须被拒，而不是静默变成
+// 「扩展没连上 + 零个 pi」——版本混用不支持（ADR-0001），宁可当场报错。
+check('sessions 帧必须是结构化的：缺 extensionLinked 被拒', parseSessionFrame(JSON.stringify({ t: 'sessions', bridgePort: 1, sessions: [] })) === null)
+check('sessions 帧必须是结构化的：detail 字符串那种被拒', parseSessionFrame(JSON.stringify({ t: 'sessions', extensionLinked: true, detail: '{"sessions":[]}' })) === null)
+check('sessions 帧里每一项都要有字符串 key', parseSessionFrame(JSON.stringify({ t: 'sessions', extensionLinked: true, bridgePort: 1, sessions: [{ label: 'pi' }] })) === null)
 
 // ---- 2. 交叉检查：从源码里抽出「每条链路上发出去的 t」，喂给对面那一侧的解析器 ----
 // 上面那张表是人手写的，会漏；这一层是防以后又加一种帧却忘了改对面。
@@ -93,9 +99,9 @@ const sessionUp = [...sentTypes(SRC.link, 'sendRaw'), ...sentTypes(SRC.link, 'so
 const extDown = sentTypes(SRC.broker, 'sendToExtension')
 const extUp = sentTypes(SRC.offscreen, 'this.send')
 
-check(`broker 发给 pi 的 ${sessionDown.length} 种帧，pi 侧解析器都认`, sessionDown.every(t => parseSessionFrame(JSON.stringify({ t, sessionKey: 'k', code: 'c', id: 1, type: 'x', detail: 'd', ok: true })) !== null), sessionDown.filter(t => parseSessionFrame(JSON.stringify({ t, sessionKey: 'k', code: 'c', id: 1, type: 'x' })) === null).join(', '))
-check(`pi 发给 broker 的 ${sessionUp.length} 种帧，broker 侧解析器都认`, sessionUp.length > 0 && sessionUp.every(t => parseSessionFrame(JSON.stringify({ t, key: 'k', token: 't', id: 1, name: 'n', args: {} })) !== null), sessionUp.join(', '))
-check(`pi 上行帧里带 tools 清单的那种，解析器也认（register 要 key+token）`, parseSessionFrame(JSON.stringify({ t: 'register', key: 'k', token: 't', previousKey: 'k0' })) !== null)
+check(`broker 发给 pi 的 ${sessionDown.length} 种帧，pi 侧解析器都认`, sessionDown.every(t => parseSessionFrame(JSON.stringify({ t, sessionKey: 'k', code: 'c', id: 1, type: 'x', detail: 'd', ok: true, extensionLinked: true, bridgePort: 1, sessions: [] })) !== null), sessionDown.filter(t => parseSessionFrame(JSON.stringify({ t, sessionKey: 'k', code: 'c', id: 1, type: 'x', extensionLinked: true, bridgePort: 1, sessions: [] })) === null).join(', '))
+check(`pi 发给 broker 的 ${sessionUp.length} 种帧，broker 侧解析器都认`, sessionUp.length > 0 && sessionUp.every(t => parseSessionFrame(JSON.stringify({ t, key: 'k', token: 't', id: 1, name: 'n', args: {}, type: 'x', detail: 'd' })) !== null), sessionUp.join(', '))
+check(`pi 上行帧里带 tools 清单的那种，解析器也认（register 要 key+token）`, parseSessionFrame(JSON.stringify({ t: 'register', key: 'k', token: 't', label: 'pi', pid: 1, tools: ['browser_navigate'] })) !== null)
 check(`broker 发给扩展的 ${extDown.length} 种帧，offscreen.js 里都有分支`, extDown.every(t => new RegExp(`case '${t}':`).test(SRC.offscreen)), extDown.filter(t => !new RegExp(`case '${t}':`).test(SRC.offscreen)).join(', '))
 check(`扩展发上来的 ${extUp.length} 种帧，parseFrame 都认`, extUp.length > 0 && extUp.every(t => parseFrame(JSON.stringify({ t, token: 't', id: 1, info: {} })) !== null), extUp.filter(t => parseFrame(JSON.stringify({ t, token: 't', id: 1, info: {} })) === null).join(', '))
 

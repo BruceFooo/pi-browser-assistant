@@ -44,7 +44,14 @@ _Avoid_: primary session, active session (both removed)
 **Caps**:
 The caller's budget for a call: `snapshotMaxChars`, `maxInteractiveItems`,
 `screenshot`, `tools`. Per connection, because they come from that pi's context window.
+The extension's defaults are the policy - 12 000 characters, 60 items, clamped to 500-120 000 -
+because nothing sizes them from a live pi: `setCaps` is API for a consumer that can.
 _Avoid_: limits, settings
+
+**Panel caller**:
+The caller a side panel raw tool call answers to (`panel`). No pi stands behind it, so it gets
+the default caps and its own delta baseline rather than borrowing whichever pi worked last.
+_Avoid_: synthetic session, fake pi, "the panel acts as the current session"
 
 **Delta baseline**:
 The content-script view numbering a previous snapshot left behind, kept per

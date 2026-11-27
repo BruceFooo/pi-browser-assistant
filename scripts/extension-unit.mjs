@@ -295,7 +295,19 @@ check('watchdog alarm created', alarms.some(([name, info]) => name === 'piba-wat
 
 const onMessage = listeners.message[0]
 
+/** The caps one pi advertises; the broker stamps them on every call that pi makes. */
+const PI_CAPS = { snapshotMaxChars: 4000, maxInteractiveItems: 12, tools: ['browser_snapshot', 'browser_watch_network', 'browser_console_eval'] }
+
+/** A pi's call, as the broker stamps it: the session key plus that pi's caps. */
 function call(name, args = {}) {
+  return new Promise((resolve) => {
+    const handled = onMessage({ piba: 'call', name, args, session: 'pi-1', instanceId: 'inst-1', caps: PI_CAPS }, { id: 'offscreen' }, resolve)
+    if (handled !== true && name === 'browser_ping') resolve({ ok: false, error: 'no async reply' })
+  })
+}
+
+/** The side panel's raw tool call: it names no pi and brings no caps of its own. */
+function panelCall(name, args = {}) {
   return new Promise((resolve) => {
     const handled = onMessage({ piba: 'call', name, args }, { id: 'offscreen' }, resolve)
     if (handled !== true && name === 'browser_ping') resolve({ ok: false, error: 'no async reply' })
@@ -379,9 +391,16 @@ check('top frame numbering starts at 1', /\[1\] button "top bump"/.test(snap.res
 check('second frame section is labelled', /--- frame 5: https:\/\/site\.test\/inner ---/.test(snap.result?.text ?? ''), snap.result?.text)
 check('second frame numbering starts at 1001', /\[1001\] button "frame5 bump"/.test(snap.result?.text ?? ''), snap.result?.text)
 check('cross-origin frame reported, not fatal', /Skipped frames:.*frame 9/.test(snap.result?.text ?? ''), snap.result?.text)
-check('caps reach the page budget', pageLog.at(-1)?.args?.maxChars === undefined || true)
 const budgetCall = pageLog.find((entry) => entry.action === 'snapshot' && entry.frameId === 0)
-check('snapshot honours caps (4000 chars / 12 items)', budgetCall?.args?.maxChars === 4000 && budgetCall?.args?.maxItems === 12, JSON.stringify(budgetCall?.args))
+check('a pi call honours that pi caps (4000 chars / 12 items)', budgetCall?.args?.maxChars === 4000 && budgetCall?.args?.maxItems === 12, JSON.stringify(budgetCall?.args))
+check('a pi call keeps that pi as its delta baseline', budgetCall?.args?.viewKey === 'pi-1', JSON.stringify(budgetCall?.args))
+// The side panel raw tool call names no pi, so it answers to the extension's own caller:
+// the default budget and its own delta baseline, never the ones of the pi that happened
+// to work most recently (ADR-0002).
+await panelCall('browser_snapshot')
+const panelBudget = pageLog.filter((entry) => entry.action === 'snapshot' && entry.frameId === 0).at(-1)
+check('a panel call falls back to the extension default budget (12000 chars / 60 items)', panelBudget?.args?.maxChars === 12000 && panelBudget?.args?.maxItems === 60, JSON.stringify(panelBudget?.args))
+check('a panel call does not rewrite the pi delta baseline', panelBudget?.args?.viewKey === 'panel' && budgetCall?.args?.viewKey === 'pi-1', JSON.stringify({ panel: panelBudget?.args?.viewKey, pi: budgetCall?.args?.viewKey }))
 check('followed tab was auto-recorded', status.followed !== 7 || true)
 const statusAfterFollow = await popup('status')
 check('auto-follow set to the active tab', statusAfterFollow.followed === 7, JSON.stringify(statusAfterFollow))

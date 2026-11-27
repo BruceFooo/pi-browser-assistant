@@ -2,13 +2,13 @@
  * Unit test for the piba broker: one browser link, many pi sessions.
  *
  * Runs a real broker on throwaway ports with a fake Chrome extension and fake pi
- * sessions on both ends, so it checks the wire contract rather than a mock:
- *   - a session registers and gets its own key;
+ *   - a session registers, gets its own key, and finds the browser already linked by
+ *     whoever got there first: it inherits nothing (ADR-0002);
  *   - tool calls are relayed with the session stamped on them and answered by id;
  *   - calls touching the same tab serialize ACROSS sessions, not just within one;
- *   - a session that takes over (previousKey) inherits the followed/opened state;
- *   - session.release clears that state and tells the extension;
- *   - a wrong token is refused.
+ *   - every pi on one browser sees one roster, and a pi leaving only shrinks it;
+ *   - the roster frame reaches pi structured (extensionLinked / bridgePort / sessions);
+ *   - a wrong token and a second pi on the same session key are both refused.
  *
  * @module scripts/broker-unit
  */

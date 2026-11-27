@@ -7,7 +7,7 @@ Chrome/Edge browser:
 | --- | --- | --- |
 | pi side | `~/.pi/agent/extensions/pi-browser-assistant/` | pi extension: a shared browser link (`src/bridge.ts` over the broker) + 29 `browser_*` tools + `/piba` command |
 | middle layer | `src/broker.ts` (`npm run broker`, or `service/piba-broker.xml`) | `piba-broker`: keeps the one browser link and multiplexes every pi onto it |
-| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.6.0 |
+| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.7.0 |
 
 The pi side starts automatically with pi. The browser side you install once by hand.
 
@@ -285,9 +285,11 @@ Besides the switches, the panel has a **Raw tool call** box: the tool drop-down 
 tools the pi driving this browser registered (every pi advertises them in the `caps.tools` of
 its calls, with a built-in fallback for the moment before the first pi has called), split into
 *page and tabs* and *developer tools (need the allowance)*, and the arguments box shows an
-example payload for the selected tool. Whatever you send goes through the same path a pi call takes
-pi's own tools use, so the same caps, timeouts and element-number rules apply — which makes
-it the fastest way to see a raw tool result while debugging.
+example payload for the selected tool. Whatever you send goes through the same code path a pi
+call takes — same timeouts, same element-number rules — but it answers to its own caller (the
+`panel` one in GLOSSARY), so it runs on the extension's default snapshot budget and its own
+element numbering instead of spending the budget of whichever pi last worked. That makes it the
+fastest way to see a raw tool result while debugging without disturbing what a pi is doing.
 
 The tab table and the capture drop-down come from the extension itself (`chrome.tabs.query`),
 not from pi, so every page tab is listed even when pi has never touched it; `chrome://` and
