@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>pi Browser Assistant</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: #1b1f23;
+        --muted: #586069;
+        --line: #e1e4e8;
+        --bg: #ffffff;
+        --ok: #2ea043;
+        --off: #6e7781;
+        --warn: #b08800;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: #e6edf3;
+          --muted: #9aa4b0;
+          --line: #30363d;
+          --bg: #0d1117;
+          --ok: #3fb950;
+          --off: #768390;
+          --warn: #d29922;
+        }
+      }
+      body {
+        margin: 0;
+        width: 320px;
+        font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+        color: var(--fg);
+        background: var(--bg);
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      header img {
+        width: 20px;
+        height: 20px;
+      }
+      header strong {
+        font-size: 13px;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--off);
+        flex: none;
+      }
+      .dot.on {
+        background: var(--ok);
+      }
+      .dot.err {
+        background: var(--warn);
+      }
+      section {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      section:last-of-type {
+        border-bottom: 0;
+      }
+      h2 {
+        margin: 0 0 6px;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--muted);
+        font-weight: 600;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 2px 0;
+      }
+      .row span:first-child {
+        color: var(--muted);
+      }
+      .row span:last-child {
+        text-align: right;
+        word-break: break-all;
+      }
+      button {
+        font: inherit;
+        width: 100%;
+        text-align: left;
+        padding: 7px 9px;
+        margin: 3px 0;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+      }
+      button:hover {
+        border-color: var(--muted);
+      }
+      .state {
+        font-weight: 600;
+      }
+      .state.on {
+        color: var(--ok);
+      }
+      .state.off {
+        color: var(--warn);
+      }
+      .hint {
+        color: var(--muted);
+        margin: 4px 0 0;
+      }
+      .err {
+        color: var(--warn);
+        margin: 4px 0 0;
+        word-break: break-word;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        font-size: 12px;
+      }
+      label.toggle {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img src="icons/icon32.png" alt="" />
+      <strong>pi Browser Assistant</strong>
+      <span id="dot" class="dot"></span>
+    </header>
+
+    <section>
+      <h2>Bridge</h2>
+      <div class="row"><span>Status</span><span id="state" class="state">checking...</span></div>
+      <div class="row"><span>pi</span><span id="port">-</span></div>
+      <div class="row"><span>Followed tab</span><span id="followed">none</span></div>
+      <div class="row"><span>Tabs pi opened</span><span id="opened">0</span></div>
+      <p class="hint" id="hint">In pi, browser tools become available once this shows linked.</p>
+      <p class="err" id="error" hidden></p>
+      <button id="reconnect">Reconnect now</button>
+      <button id="diagnose">Run connection check</button>
+      <pre id="log" style="display:none; max-height:150px; overflow:auto; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:11px; white-space:pre-wrap; word-break:break-word; border:1px solid #d0d0d0; border-radius:6px; padding:6px; margin:8px 0 0;"></pre>
+      <p class="hint"><button id="openPanel" style="font:inherit; background:none; border:none; padding:0; text-decoration:underline; cursor:pointer;">Open the full panel</button> for the log, the tab list and raw tool calls (also available as a DevTools panel named &quot;pi Browser&quot;).</p>
+    </section>
+
+    <section>
+      <h2>Tab control</h2>
+      <label class="toggle"><input type="checkbox" id="control" /> let pi click, type and navigate pages</label>
+      <p class="hint">Off means every page action fails until you turn it back on.</p>
+      <button id="follow">Follow this tab</button>
+      <button id="unfollow">Stop following</button>
+      <button id="close-tabs">Close tabs pi opened</button>
+    </section>
+
+    <section>
+      <h2>Developer tools</h2>
+      <label class="toggle"><input type="checkbox" id="devtools" /> allow developer tools</label>
+      <p class="hint">
+        High privilege: lets pi inspect and change page elements and CSS, run
+        JavaScript in the page, and read captured network requests. While the
+        debugger is attached, Chrome cannot open its own DevTools on the same tab.
+      </p>
+      <div id="approvals"></div>
+      <button id="devtools-status">Show what is captured</button>
+      <p class="hint" id="devtools-note">
+        Off means pi has to ask before each of those calls: an Approve button
+        appears here and in the side panel, and a request nobody answers is
+        refused after two minutes.
+      </p>
+    </section>
+  </body>
+  <script src="popup.js"></script>
+</html>

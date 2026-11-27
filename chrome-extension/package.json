@@ -1,0 +1,6 @@
+{
+  "name": "pi-browser-assistant-extension",
+  "private": true,
+  "type": "module",
+  "description": "Marks the extension sources as ES modules so Chrome's service worker and the Node test harness parse the same files."
+}

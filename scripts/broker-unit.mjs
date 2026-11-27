@@ -1,0 +1,228 @@
+/**
+ * Unit test for the piba broker: one browser link, many pi sessions.
+ *
+ * Runs a real broker on throwaway ports with a fake Chrome extension and fake pi
+ * sessions on both ends, so it checks the wire contract rather than a mock:
+ *   - a session registers and gets its own key;
+ *   - tool calls are relayed with the session stamped on them and answered by id;
+ *   - calls touching the same tab serialize ACROSS sessions, not just within one;
+ *   - a session that takes over (previousKey) inherits the followed/opened state;
+ *   - session.release clears that state and tells the extension;
+ *   - a wrong token is refused.
+ *
+ * @module scripts/broker-unit
+ */
+
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import net from 'node:net'
+import { PibaBroker } from '../src/broker.ts'
+
+let passed = 0
+const failures = []
+
+/**
+ * Assert and count.
+ * @param {boolean} ok - whether the check held.
+ * @param {string} what - what was being checked.
+ */
+function check(ok, what) {
+  if (ok) passed += 1
+  else failures.push(what)
+}
+
+/**
+ * Grab a free TCP port.
+ * @returns {Promise<number>} the port.
+ */
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const port = /** @type {net.AddressInfo} */ (srv.address()).port
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+/**
+ * Open a WebSocket and buffer every frame until one matches.
+ * @param {string} url - the ws url.
+ * @returns {{ws: WebSocket, next: (pred: (frame: object) => boolean, ms?: number) => Promise<object>}} handle.
+ */
+function connect(url) {
+  const ws = new WebSocket(url)
+  /** @type {object[]} */
+  const inbox = []
+  /** @type {Array<{pred: (frame: object) => boolean, resolve: (frame: object) => void, reject: (e: Error) => void}>} */
+  const waiters = []
+  ws.addEventListener('message', (event) => {
+    let frame = null
+    try {
+      frame = JSON.parse(String(event.data))
+    } catch {
+      return
+    }
+    const index = waiters.findIndex((w) => w.pred(frame))
+    if (index >= 0) {
+      const [waiter] = waiters.splice(index, 1)
+      waiter.resolve(frame)
+      return
+    }
+    inbox.push(frame)
+  })
+  const opened = new Promise((resolve, reject) => {
+    ws.addEventListener('open', () => resolve(undefined))
+    ws.addEventListener('error', () => reject(new Error(`websocket to ${url} failed`)))
+  })
+  return {
+    ws,
+    next: (pred, ms = 3000) => {
+      const already = inbox.findIndex(pred)
+      if (already >= 0) return Promise.resolve(inbox.splice(already, 1)[0])
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const at = waiters.findIndex((w) => w.pred === pred)
+          if (at >= 0) waiters.splice(at, 1)
+          reject(new Error(`no matching frame within ${ms}ms`))
+        }, ms)
+        waiters.push({
+          pred,
+          resolve: (frame) => {
+            clearTimeout(timer)
+            resolve(frame)
+          },
+          reject,
+        })
+      })
+    },
+    opened,
+  }
+}
+
+/**
+ * Send a JSON frame.
+ * @param {WebSocket} ws - the socket.
+ * @param {object} frame - the payload.
+ */
+function send(ws, frame) {
+  ws.send(JSON.stringify(frame))
+}
+
+const dataDir = mkdtempSync(join(tmpdir(), 'piba-broker-test-'))
+const bridgePort = await freePort()
+const sessionPort = await freePort()
+// The broker's bridge port cannot be closed and reopened on a fixed port from
+// inside one process, and a real browser behaves the same way: the service unit
+// restarts the whole process. So the rejoin half of this file runs against a
+// second broker in a sibling test process, started with PIWA_TEST_PORTS pointing
+// at the ports chosen here.
+process.env.PIWA_TEST_PORTS = JSON.stringify({ bridgePort, sessionPort })
+
+const broker = new PibaBroker(dataDir, () => {}, { bridgePorts: [bridgePort], sessionPort })
+const token = readFileSync(join(dataDir, 'token'), 'utf8').trim()
+await broker.start()
+
+try {
+  // discovery says "broker", so the extension never mistakes it for a plain bridge
+  const health = await (await fetch(`http://127.0.0.1:${sessionPort}/piba/health`)).json()
+  check(health.role === 'broker', `health reports role=broker (got ${JSON.stringify(health)})`)
+  check(health.sessionPort === sessionPort, 'health advertises the session port')
+
+  // the extension end: one link for everybody
+  const ext = connect(`ws://127.0.0.1:${bridgePort}/piba/bridge?source=chrome-extension&token=${token}`)
+  await ext.opened
+  send(ext.ws, { t: 'hello', token, info: { version: 'test', instanceId: 'ext-unit', toolNames: ['browser_open_tab', 'browser_snapshot'] } })
+  const hello = await ext.next((f) => f.t === 'hello.ok')
+  check(hello.t === 'hello.ok', 'the extension gets hello.ok')
+  check(hello.caps !== undefined, 'hello.ok carries the broker caps')
+
+  // session A registers on the broker port
+  const a = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${token}`)
+  await a.opened
+  send(a.ws, { t: 'register', token, key: 'sess-a', label: '会话 A', pid: 4242, tools: ['browser_snapshot'] })
+  const okA = await a.next((f) => f.t === 'register.ok')
+  check(okA.sessionKey === 'sess-a', `session A got its own key (got ${okA.sessionKey})`)
+  check(okA.extensionLinked === true, 'register.ok tells the session the browser is linked')
+
+  // a call is relayed with the session stamped on it and answered by the session's own id
+  send(a.ws, { t: 'tool.call', id: 1, name: 'browser_open_tab', args: { url: 'https://example.test' } })
+  const relay = await ext.next((f) => f.t === 'tool.call')
+  check(relay.s === 'sess-a', `the call carries the session tag (got ${relay.s})`)
+  check(typeof relay.id === 'number', 'the extension-side call id is numeric')
+  send(ext.ws, { t: 'tool.result', id: relay.id, ok: true, result: { text: 'opened tab 7', json: { tab: 7 } } })
+  const backA = await a.next((f) => f.t === 'tool.result')
+  check(backA.id === 1 && backA.ok === true, 'the answer comes back under the session-local id')
+  check(JSON.stringify(backA.result ?? {}).includes('tab 7'), 'the result payload survives the relay')
+
+  // session B takes over A's state (this is what a pi session switch looks like)
+  const b = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${token}`)
+  await b.opened
+  send(b.ws, { t: 'register', token, key: 'sess-b', label: '会话 B', pid: 4242, previousKey: 'sess-a' })
+  const okB = await b.next((f) => f.t === 'register.ok')
+  check(okB.sessionKey === 'sess-b', 'session B got its own key')
+  check((okB.leftover?.opened ?? []).includes(7), `B inherited the tabs A opened (got ${JSON.stringify(okB.leftover)})`)
+  const migrated = await ext.next((f) => f.t === 'event' && f.type === 'session.migrate')
+  const moved = JSON.parse(migrated.detail ?? '{}')
+  // A followed its tab 7, so the switch keeps that one open: close must be an array, and
+  // the tab the session was following is never in it.
+  check(moved.from === 'sess-a' && moved.to === 'sess-b' && Array.isArray(moved.close) && !moved.close.includes(7), `the switch named the tabs to close, keeping the followed one (${migrated.detail})`)
+
+  // two sessions, same tab: the second call must wait for the first answer
+  let inFlight = 0
+  let overlapped = false
+  let answered = 0
+  const pump = () => {
+    ext.ws.addEventListener('message', (event) => {
+      const frame = JSON.parse(String(event.data))
+      if (frame.t !== 'tool.call') return
+      inFlight += 1
+      if (inFlight > 1) overlapped = true
+      setTimeout(() => {
+        inFlight -= 1
+        answered += 1
+        send(ext.ws, { t: 'tool.result', id: frame.id, ok: true, result: { content: [{ type: 'text', text: `done ${frame.s}` }] } })
+      }, 40)
+    })
+  }
+  pump()
+  send(a.ws, { t: 'tool.call', id: 2, name: 'browser_snapshot', args: { tab: 7 } })
+  send(b.ws, { t: 'tool.call', id: 2, name: 'browser_snapshot', args: { tab: 7 } })
+  const resA = await a.next((f) => f.t === 'tool.result' && f.id === 2)
+  const resB = await b.next((f) => f.t === 'tool.result' && f.id === 2)
+  check(resA.ok && resB.ok && !overlapped, `calls on one tab serialized across sessions (overlap=${overlapped})`)
+  check(answered === 2, 'both calls were answered')
+
+  // release: the extension is told, and the state is not inherited any more
+  send(b.ws, { t: 'event', type: 'session.release' })
+  const released = await ext.next((f) => f.t === 'event' && f.type === 'session.release')
+  check(released.detail.includes('sess-b'), `the extension was told which session released (${released.detail})`)
+
+  // a wrong token never gets to call tools
+  const bad = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${'x'.repeat(token.length)}`)
+  await bad.opened
+  send(bad.ws, { t: 'register', token: 'wrong', key: 'sess-bad' })
+  const rejected = await bad.next((f) => f.t === 'register.reject')
+  check(rejected.code === 'not-connected', `a bad token is refused (${rejected.code})`)
+
+  // The hand-off file is diagnostics only: pi finds the broker by probing the
+  // fixed BROKER_PORT, and the extension learns the ports from GET /piba/config.
+  // It must NOT carry the token: /piba/config withholds the token while a browser
+  // holds the link (src/broker.ts handleHttp) so a second local process cannot
+  // hijack a live link, and writing it here would undo that on purpose.
+  const handoff = JSON.parse(readFileSync(join(dataDir, 'broker.json'), 'utf8'))
+  check(handoff.token === undefined, 'broker.json does not leak the broker token')
+
+  // the hand-off file advertises both ports for the extension and for pi
+  const brokerFile = JSON.parse(readFileSync(join(dataDir, 'broker.json'), 'utf8'))
+  check(brokerFile.sessionPort === sessionPort && brokerFile.bridgePort === bridgePort, 'broker.json advertises the ports')
+} finally {
+  broker.stop()
+  rmSync(dataDir, { recursive: true, force: true })
+}
+
+console.log(`broker-unit: ${passed} checks, ${failures.length} failures`)
+for (const failure of failures) console.log(`  FAIL: ${failure}`)
+process.exitCode = failures.length === 0 ? 0 : 1

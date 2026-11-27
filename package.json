@@ -1,0 +1,17 @@
+{
+  "name": "pi-browser-assistant",
+  "version": "0.6.0",
+  "private": true,
+  "description": "pi extension: browser tools backed by the pi Browser Assistant Chrome extension, plus aliyun ops and learning-mode skills.",
+  "type": "module",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "check": "node --experimental-strip-types --check src/index.ts && node --experimental-strip-types --check src/bridge.ts && node --experimental-strip-types --check src/session-link.ts && node --experimental-strip-types --check src/broker.ts && node --experimental-strip-types --check src/tools.ts && node --experimental-strip-types --check src/protocol.ts && node --experimental-strip-types --check src/ws.ts && node --experimental-strip-types --check src/safe-ui.ts && node --check chrome-extension/background.js && node --check chrome-extension/devtools.js && node --check chrome-extension/panel.js && node --check chrome-extension/popup.js && node --check chrome-extension/content.js && node --check chrome-extension/offscreen.js",
+    "broker": "node --experimental-strip-types src/broker.ts",
+    "test:safe-ui": "node --experimental-strip-types scripts/safe-ui-unit.mjs",
+    "test:protocol": "node --experimental-strip-types scripts/protocol-unit.mjs",
+    "test": "npm run -s check && node --experimental-strip-types scripts/safe-ui-unit.mjs && node --experimental-strip-types scripts/protocol-unit.mjs && node scripts/content-unit.mjs && node scripts/extension-unit.mjs && node scripts/devtools-unit.mjs && node scripts/transport-unit.mjs && node scripts/multi-session-unit.mjs && node scripts/broker-unit.mjs && node scripts/bridge-smoke.mjs"
+  }
+}

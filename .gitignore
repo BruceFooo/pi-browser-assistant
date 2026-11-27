@@ -1,0 +1,14 @@
+# Test-harness scratch: Chrome profiles and bridge data dirs the scripts recreate on every run
+# (scripts/content-unit.mjs, e2e-chrome.mjs, multi-session-unit.mjs, transport-unit.mjs,
+#  diag-extension.mjs, extension-unit.mjs, devtools-unit.mjs, bridge-smoke.mjs)
+.tmp-*/
+
+# Runtime artifacts: the piba-broker Windows service writes its logs here (logs/service/*)
+logs/
+
+# The shared token lives outside the repo (~/.pi/agent/pi-browser-assistant/token).
+# Nothing in this tree should ever hold it.
+token
+runtime.json
+
+node_modules/

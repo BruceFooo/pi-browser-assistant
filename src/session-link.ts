@@ -1,0 +1,592 @@
+/**
+ * The pi side of the piba broker.
+ *
+ * pi reloads its extension every time a session is created, switched, forked or
+ * resumed — that reload used to be why each session ended up with its own browser
+ * link. This client therefore lives on `globalThis`, one instance per pi *process*:
+ * a reload adopts the instance that is already connected, so N sessions of one pi
+ * keep one link, and the broker keeps their actions in one global queue.
+ *
+ * The broker owns the extension connection, the call-id space and the per-tab
+ * queues; this client owns an id allocator, a queue of its own (so two calls in
+ * the same pi never race), a timeout, and a reconnect loop that does not die when
+ * the extension does. It speaks the `SessionFrame` dialect from protocol.ts.
+ */
+import {
+  BROKER_PORT,
+  CALL_QUEUE_TTL_MS,
+  DEFAULT_CALL_TIMEOUT_MS,
+  HEALTH_PATH,
+  SESSION_PATH,
+  SESSION_RECONNECT_MS,
+  parseSessionFrame,
+  type SessionFrame,
+  type ToolResult,
+} from './protocol.ts'
+
+/** What the link looks like to the bridge and to the piba panel. */
+export interface SessionLinkState {
+  /** True while the WebSocket to the broker is open and registered. */
+  connected: boolean
+  /** False on purpose: a session link never listens; only the broker does. */
+  listening: false
+  /** Port the broker answers on. */
+  brokerPort: number | null
+  /** The session key this link is registered as (pi's session id). */
+  sessionKey: string
+  /** True when the broker reports a live extension behind the link. */
+  extensionLinked: boolean
+  /**
+   * Browser state the broker kept for the session this one replaced: the tab it
+   * was following and the tabs that session opened. Non-null means a handoff
+   * happened, which is what `/piba` shows to confirm a switch actually moved.
+   */
+  leftover: { followed: number | null; opened: number[] } | null
+  /** instanceId of the broker this link is registered with. */
+  brokerInstanceId: string | null
+  /** Last link failure, for the status line. */
+  lastError: string | null
+  /** Consecutive reconnect attempts since the link last connected. */
+  reconnectAttempts: number
+}
+
+/** Callback shape reused from bridge.ts. */
+export type SessionEventListener = (type: string, detail?: string) => void
+
+/** Options for one call. */
+export interface SessionCallOptions {
+  /** Milliseconds before the call is abandoned. */
+  timeoutMs?: number
+  /** Serialization bucket. Defaults to the `tab` argument, like the bridge. */
+  queueKey?: string | number
+  /** Abandon the call when the tool call is aborted. */
+  signal?: AbortSignal
+  /** Accepted for symmetry with the bridge; the budget is negotiated by caps. */
+  snapshotMaxChars?: number
+}
+
+/** Error carrying a stable code for the tool layer. */
+export class SessionLinkError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+interface PendingCall {
+  resolve: (result: ToolResult) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+  name: string
+  queuedAt: number
+  /** True once the frame reached the broker, so a drop knows it may have run. */
+  sent: boolean
+}
+
+/** Someone waiting for the link to come back. */
+interface LinkWaiter {
+  resolve: () => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
+interface BrokerInfo {
+  role?: string
+  version?: string
+  instanceId?: string
+  listening?: boolean
+  sessionCount?: number
+  extensionLinked?: boolean
+  sessions?: unknown
+}
+
+/** A session the broker currently has registered, for `/piba` and the panel. */
+export interface BrokerRosterEntry {
+  key: string
+  label?: string
+  pid?: number
+  opened?: number[]
+  lastSeenAt?: number
+}
+
+const OPEN_HANDSHAKE_MS = 2_000
+/**
+ * How long one connection attempt waits for the socket plus the `register.ok`
+ * before giving up. Kept well under SESSION_RECONNECT_MS so a failing attempt
+ * never stacks on top of the retry cadence.
+ */
+const REGISTER_HANDSHAKE_MS = 1_500
+
+/**
+ * Ask the fixed broker port whether a broker is up. Used once per bridge start:
+ * finding one means this pi must not bind a port of its own.
+ * @param timeoutMs - how long to wait for the health probe.
+ */
+export async function probeBroker(timeoutMs = 800): Promise<BrokerInfo | null> {
+  const url = `http://127.0.0.1:${BROKER_PORT}${HEALTH_PATH}`
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
+    if (!response.ok) return null
+    const info = (await response.json()) as BrokerInfo
+    return info.role === 'broker' ? info : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * One pi session's link to the broker. Lives on `globalThis` (see index.ts) so an
+ * extension reload adopts the socket instead of opening a second one.
+ */
+export class SessionLink {
+  /** The session key this link last registered as. */
+  private keyInternal: string
+  private label: string
+  private pid: number
+  private tools: string[]
+  private previousKey: string | undefined
+
+  private socket: WebSocket | null = null
+  /** Bumped on every deliberate close so a stale socket cannot retrigger anything. */
+  private generation = 0
+  private nextCallId = 1
+  private readonly pending = new Map<number, PendingCall>()
+  private readonly queues = new Map<string | number, Promise<void>>()
+  /** Last time each queue key was used, so idle ones can be dropped. */
+  private readonly queueTouched = new Map<string | number, number>()
+  private keepalive: ReturnType<typeof setInterval> | undefined
+  private retryTimer: ReturnType<typeof setTimeout> | undefined
+  private connecting: Promise<boolean> | null = null
+  private waiters: LinkWaiter[] = []
+  private stopped = false
+
+  private readonly state: SessionLinkState = {
+    connected: false,
+    listening: false,
+    brokerPort: null,
+    sessionKey: '',
+    extensionLinked: false,
+    leftover: null,
+    brokerInstanceId: null,
+    lastError: null,
+    reconnectAttempts: 0,
+  }
+
+  /** Kept alive while pending calls exist, for the error message. */
+  private lastProbe: BrokerInfo | null = null
+  private probeInFlight: Promise<BrokerInfo | null> | null = null
+
+  /** The shared piba token the broker checks on register. */
+  private readonly token: string
+  /** Where link/extension events go (the bridge's own listener). */
+  private readonly onEvent: SessionEventListener
+
+  constructor(
+    token: string,
+    info: { key: string; label?: string; pid?: number; tools?: string[]; previousKey?: string },
+    onEvent: SessionEventListener = () => {},
+  ) {
+    this.token = token
+    this.onEvent = onEvent
+    this.keyInternal = info.key
+    this.label = info.label ?? ''
+    this.pid = info.pid ?? process.pid
+    this.tools = info.tools ?? []
+    this.previousKey = info.previousKey
+    this.state.sessionKey = info.key
+  }
+
+  /** Snapshot of the link state. */
+  get status(): SessionLinkState {
+    return { ...this.state, leftover: this.state.leftover ? { ...this.state.leftover, opened: [...this.state.leftover.opened] } : null }
+  }
+
+  /** The session key this link speaks for right now. */
+  get key(): string {
+    return this.keyInternal
+  }
+
+  /** True while the socket is registered with the broker. */
+  get connected(): boolean {
+    return this.state.connected
+  }
+
+  /** Browser state handed over by the session this one replaced. */
+  get hasInheritedState(): boolean {
+    return this.state.leftover !== null
+  }
+
+  /** Which sessions the broker currently has registered, as reported by the broker. */
+  get roster(): BrokerRosterEntry[] {
+    return Array.isArray(this.lastProbe?.sessions) ? (this.lastProbe?.sessions as BrokerRosterEntry[]) : []
+  }
+
+  /**
+   * Open (or join an in-flight attempt at) the link.
+   * @param opts.retry - keep retrying in the background after a failed attempt, so
+   * a pi that loaded while the broker was restarting still gets a browser a few
+   * seconds later instead of falling back to a second direct link forever.
+   * @returns true if the link is registered by the time the promise resolves.
+   */
+  async start(opts: { retry?: boolean } = {}): Promise<boolean> {
+    if (this.stopped) this.stopped = false
+    if (this.state.connected) return true
+    if (this.connecting !== null) return await this.connecting
+    this.connecting = this.attempt()
+    const up = await this.connecting
+    this.connecting = null
+    if (!up && opts.retry && !this.stopped) this.scheduleRetry()
+    return up
+  }
+
+  /** Stop the link and fail everything in flight. */
+  stop(): void {
+    this.stopped = true
+    this.clearTimers()
+    const socket = this.socket
+    this.socket = null
+    this.generation += 1
+    try {
+      socket?.close()
+    } catch {
+      /* already gone */
+    }
+    this.state.connected = false
+    this.state.brokerPort = null
+    this.rejectAll(new SessionLinkError('bridge-closed', 'the browser bridge is shutting down'))
+  }
+
+  /**
+   * Run one browser action through the broker.
+   * @param name - action name (also the tool name).
+   * @param args - action arguments.
+   * @param options - timeout, abort signal, queue key.
+   */
+  async call(name: string, args: Record<string, unknown>, options: SessionCallOptions = {}): Promise<ToolResult> {
+    if (!this.state.connected) {
+      // A call that lands while the link is mid-reconnect waits for the link
+      // instead of failing, because the link comes back on its own.
+      const timeoutMs = Math.max(1, Math.min(options.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, 15_000))
+      await this.waitConnected(timeoutMs)
+    }
+    const key = options.queueKey ?? (typeof args.tab === 'number' ? args.tab : 'controlled')
+    return this.enqueue(key, () => this.dispatch(name, args, options))
+  }
+
+  /** Ask the extension to release the tabs this session opened. Best effort. */
+  async releaseTabs(): Promise<void> {
+    if (!this.state.connected) return
+    try {
+      await this.call('browser_release_tabs', {})
+    } catch {
+      /* nothing to release */
+    }
+  }
+
+  /**
+   * Re-register this link under a new session key, keeping the socket.
+   * This is what makes a session switch cheap: the broker moves the followed tab
+   * and the tab list from the old key to the new one.
+   * @param info - new key/label/tools; omitted fields keep their current value.
+   */
+  async rekey(info: { key?: string; label?: string; tools?: string[]; pid?: number }): Promise<SessionLinkState> {
+    if (info.key !== undefined && info.key !== this.keyInternal) {
+      this.previousKey = this.keyInternal
+      this.keyInternal = info.key
+    }
+    if (info.label !== undefined) this.label = info.label
+    if (info.tools !== undefined) this.tools = info.tools
+    if (info.pid !== undefined) this.pid = info.pid
+    if (this.socket !== null && this.state.connected) {
+      this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools, previousKey: this.previousKey })
+    }
+    return this.status
+  }
+
+  /** Keep the tool list fresh, since the broker reports it to the panel. */
+  setTools(tools: string[]): void {
+    this.tools = [...tools]
+  }
+
+  /** Resolve once the link is registered; reject after `timeoutMs`. */
+  waitConnected(timeoutMs: number): Promise<void> {
+    if (this.state.connected) return Promise.resolve()
+    return new Promise<void>((resolve, reject) => {
+      const entry: LinkWaiter = { resolve, reject, timer: undefined }
+      entry.timer = setTimeout(() => {
+        this.dropWaiter(entry)
+        reject(new SessionLinkError('bridge-down', `the piba broker is not answering on 127.0.0.1:${BROKER_PORT}; start it with \`npm run broker\``))
+      }, timeoutMs)
+      this.waiters.push(entry)
+    })
+  }
+
+  private dropWaiter(entry: LinkWaiter): void {
+    const at = this.waiters.indexOf(entry)
+    if (at >= 0) this.waiters.splice(at, 1)
+    if (entry.timer !== undefined) clearTimeout(entry.timer)
+  }
+
+  /**
+   * One connection attempt: open, register, wait for `register.ok`.
+   * @returns true when the broker accepted the registration.
+   */
+  private attempt(): Promise<boolean> {
+    return new Promise<boolean>(resolve => {
+      const generation = ++this.generation
+      let settled = false
+      let socket: WebSocket
+      try {
+        socket = new WebSocket(`ws://127.0.0.1:${BROKER_PORT}${SESSION_PATH}`)
+      } catch (error) {
+        this.state.lastError = error instanceof Error ? error.message : String(error)
+        resolve(false)
+        return
+      }
+      const finish = (up: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (!up && this.socket === socket) {
+          this.socket = null
+          try {
+            socket.close()
+          } catch {
+            /* already gone */
+          }
+        }
+        resolve(up)
+      }
+      const timer = setTimeout(() => {
+        this.state.lastError = `the broker on port ${BROKER_PORT} did not answer the register handshake`
+        finish(false)
+      }, REGISTER_HANDSHAKE_MS)
+
+      socket.addEventListener('open', () => {
+        this.socket = socket
+        this.state.brokerPort = BROKER_PORT
+        this.sendRaw({ t: 'register', token: this.token, key: this.keyInternal, label: this.label, pid: this.pid, tools: this.tools, previousKey: this.previousKey })
+      })
+      socket.addEventListener('message', event => {
+        if (this.socket !== socket) return
+        const frame = parseSessionFrame(String((event as MessageEvent).data ?? ''))
+        if (frame === null) return
+        if (frame.t === 'register.ok') {
+          this.state.connected = true
+          this.state.sessionKey = frame.sessionKey
+          this.state.extensionLinked = frame.extensionLinked === true
+          this.state.brokerInstanceId = this.lastProbe?.instanceId ?? null
+          this.state.leftover = frame.leftover ?? null
+          this.state.lastError = null
+          this.state.reconnectAttempts = 0
+          this.clearRetryTimer()
+          this.startKeepalive()
+          this.flushWaiters()
+          this.onEvent('connected', `session ${frame.sessionKey.slice(0, 8)}`)
+          finish(true)
+          return
+        }
+        if (frame.t === 'register.reject') {
+          this.state.lastError = `${frame.code}: ${frame.message}`
+          this.onEvent('disconnected', this.state.lastError)
+          finish(false)
+          return
+        }
+        this.handleFrame(frame)
+      })
+      socket.addEventListener('close', () => {
+        if (this.socket === socket) this.socket = null
+        if (this.generation !== generation) return
+        this.state.connected = false
+        this.state.extensionLinked = false
+        this.clearKeepalive()
+        const why = this.state.lastError ?? 'the broker link closed'
+        this.rejectAll(new SessionLinkError('bridge-down', why))
+        this.failWaiters(new SessionLinkError('bridge-down', why))
+        this.onEvent('disconnected', why)
+        finish(false)
+      })
+      socket.addEventListener('error', () => {
+        // `close` follows, and that carries the detail; nothing to add here.
+      })
+    })
+  }
+
+  /** Background retry loop. Survives an extension reload because it is the link's own timer. */
+  private scheduleRetry(): void {
+    if (this.retryTimer !== undefined || this.stopped || this.state.connected) return
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined
+      this.state.reconnectAttempts += 1
+      this.probe()
+        .then(info => {
+          if (info === null) {
+            this.state.lastError = `no piba broker on 127.0.0.1:${BROKER_PORT} (attempt ${this.state.reconnectAttempts})`
+            this.scheduleRetry()
+            return
+          }
+          void this.start({ retry: true }).then(up => {
+            if (!up) this.scheduleRetry()
+          })
+        })
+        .catch(() => this.scheduleRetry())
+    }, SESSION_RECONNECT_MS)
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = undefined
+    }
+  }
+
+  /** Ask the broker who is registered, and whether an extension is behind it. */
+  private async probe(): Promise<BrokerInfo | null> {
+    if (this.probeInFlight !== null) return await this.probeInFlight
+    this.probeInFlight = probeBroker().then(info => {
+      this.probeInFlight = null
+      if (info !== null) this.lastProbe = info
+      return info
+    })
+    return await this.probeInFlight
+  }
+
+  /** Route one call and wait for its result. */
+  private async dispatch(name: string, args: Record<string, unknown>, options: SessionCallOptions): Promise<ToolResult> {
+    if (this.socket === null || !this.state.connected) {
+      throw new SessionLinkError('bridge-down', this.state.lastError ?? 'the piba broker link is closed')
+    }
+    const id = this.nextCallId++
+    const timeoutMs = options.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS
+    return await new Promise<ToolResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return
+        this.sendRaw({ t: 'tool.cancel', id })
+        reject(new SessionLinkError('timeout', `${name} timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer, name, queuedAt: Date.now(), sent: false })
+      const abort = () => this.cancel(id)
+      options.signal?.addEventListener('abort', abort)
+      this.sendRaw({ t: 'tool.call', id, name, args, expiresAt: Date.now() + timeoutMs })
+      const call = this.pending.get(id)
+      if (call !== undefined) call.sent = true
+      if (options.signal?.aborted === true) this.cancel(id)
+    })
+  }
+
+  /** Abort an in-flight call without waiting for the round trip. */
+  cancel(id: number): void {
+    const call = this.pending.get(id)
+    if (call === undefined) return
+    this.pending.delete(id)
+    clearTimeout(call.timer)
+    this.sendRaw({ t: 'tool.cancel', id })
+    call.reject(new SessionLinkError('aborted', `the tool call ${call.name} was aborted`))
+  }
+
+  /** Handle broker-originated frames. */
+  private handleFrame(frame: SessionFrame): void {
+    switch (frame.t) {
+      case 'tool.result': {
+        const call = this.pending.get(frame.id)
+        this.pending.delete(frame.id)
+        if (call === undefined) return
+        clearTimeout(call.timer)
+        if (frame.ok) call.resolve(frame.result)
+        else call.reject(new SessionLinkError(frame.code, frame.message ?? `the browser refused ${call.name}`))
+        return
+      }
+      case 'event':
+        if (frame.type === 'extension.linked') this.state.extensionLinked = true
+        if (frame.type === 'extension.unlinked') this.state.extensionLinked = false
+        this.onEvent(frame.type, frame.detail)
+        return
+      case 'sessions':
+        this.state.extensionLinked = frame.extensionLinked === true
+        this.onEvent('sessions', frame.detail)
+        return
+      case 'error':
+        this.state.lastError = `${frame.code}: ${frame.message}`
+        this.onEvent(frame.code, frame.message)
+        return
+      case 'pong':
+        return
+      default:
+        return
+    }
+  }
+
+  /** Serialize calls per queue key so two calls in the same session never race. */
+  private enqueue(key: string | number, run: () => Promise<ToolResult>): Promise<ToolResult> {
+    const previous = this.queues.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const ticket = new Promise<void>(resolve => {
+      release = resolve
+    })
+    this.queueTouched.set(key, Date.now())
+    this.pruneQueues()
+    // The chain waits for the ticket rather than for `run()`, so a failing call
+    // cannot poison the queue for the calls behind it.
+    this.queues.set(key, previous.then(() => ticket).catch(() => undefined))
+    return previous.then(() => run()).finally(release)
+  }
+
+  /** Drop queue entries nothing has touched for CALL_QUEUE_TTL_MS. */
+  private pruneQueues(): void {
+    if (this.queueTouched.size < 64) return
+    const cut = Date.now() - CALL_QUEUE_TTL_MS
+    for (const [k, at] of this.queueTouched) {
+      if (at < cut) {
+        this.queueTouched.delete(k)
+        this.queues.delete(k)
+      }
+    }
+  }
+
+  private sendRaw(frame: SessionFrame): void {
+    if (this.socket === null || this.socket.readyState !== 1) return
+    this.socket.send(JSON.stringify(frame))
+  }
+
+  private startKeepalive(): void {
+    this.clearKeepalive()
+    this.keepalive = setInterval(() => {
+      if (this.socket === null) return
+      this.sendRaw({ t: 'ping' })
+    }, 30_000)
+  }
+
+  private clearKeepalive(): void {
+    if (this.keepalive !== undefined) {
+      clearInterval(this.keepalive)
+      this.keepalive = undefined
+    }
+  }
+
+  private clearTimers(): void {
+    this.clearKeepalive()
+    this.clearRetryTimer()
+  }
+
+  private flushWaiters(): void {
+    const list = this.waiters
+    this.waiters = []
+    for (const entry of list) entry.resolve()
+  }
+
+  private failWaiters(error: Error): void {
+    const list = this.waiters
+    this.waiters = []
+    for (const entry of list) entry.reject(error)
+  }
+
+  private rejectAll(error: Error): void {
+    for (const [, call] of this.pending) {
+      clearTimeout(call.timer)
+      call.reject(error)
+    }
+    this.pending.clear()
+  }
+}
