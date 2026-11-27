@@ -14,6 +14,6 @@
     "broker": "node --experimental-strip-types src/broker.ts",
     "test:safe-ui": "node --experimental-strip-types scripts/safe-ui-unit.mjs",
     "test:protocol": "node --experimental-strip-types scripts/protocol-unit.mjs",
-    "test": "npm run -s check && node --experimental-strip-types scripts/safe-ui-unit.mjs && node --experimental-strip-types scripts/protocol-unit.mjs && node scripts/content-unit.mjs && node scripts/extension-unit.mjs && node scripts/devtools-unit.mjs && node scripts/transport-unit.mjs && node scripts/shared-browser-unit.mjs && node scripts/broker-unit.mjs && node scripts/bridge-smoke.mjs"
+    "test": "npm run -s check && node --experimental-strip-types scripts/safe-ui-unit.mjs && node --experimental-strip-types scripts/protocol-unit.mjs && node scripts/content-unit.mjs && node scripts/ui-unit.mjs && node scripts/extension-unit.mjs && node scripts/devtools-unit.mjs && node scripts/transport-unit.mjs && node scripts/shared-browser-unit.mjs && node scripts/broker-unit.mjs && node scripts/bridge-smoke.mjs"
   }
 }

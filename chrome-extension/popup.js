@@ -19,6 +19,7 @@ const el = {
   devtools: document.getElementById('devtools'),
   approvals: document.getElementById('approvals'),
   devtoolsStatus: document.getElementById('devtools-status'),
+  devtoolsNote: document.getElementById('devtools-note'),
   trustedInput: document.getElementById('trusted-input'),
 }
 

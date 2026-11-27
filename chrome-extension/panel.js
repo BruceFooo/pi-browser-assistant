@@ -246,6 +246,7 @@ document.querySelectorAll('button[data-action]').forEach((button) => {
     const payload = { piba: 'popup', action }
     if (action === 'follow') payload.value = await activeTabId()
     if (action === 'toggle') payload.value = state.controlEnabled !== true
+    if (action === 'toggle-devtools') payload.value = state.devtoolsEnabled !== true
     if (action === 'toggle-trusted-input') payload.value = state.trustedInputEnabled !== true
     const answer = await ask(payload)
     if (action === 'log' || action === 'diagnose') await refreshLog()
