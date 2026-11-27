@@ -6,6 +6,14 @@
 # Runtime artifacts: the piba-broker Windows service writes its logs here (logs/service/*)
 logs/
 
+# The real WinSW service config holds this machine's absolute paths (node path,
+# user profile); the publishable template is service/piba-broker.example.xml.
+service/piba-broker.xml
+
+# WinSW binary (18 MB) is fetched from the official releases, not stored in git
+# (see service/piba-broker.example.xml and INSTALL.md).
+service/piba-broker.exe
+
 # The shared token lives outside the repo (~/.pi/agent/pi-browser-assistant/token).
 # Nothing in this tree should ever hold it.
 token

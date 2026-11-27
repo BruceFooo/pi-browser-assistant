@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  piba-broker Windows 服务配置模板（WinSW）。
+
+  这是 service/piba-broker.example.xml 的可发布模板：真实的 piba-broker.xml 含本机
+  绝对路径，不进 git。把本文件复制为 service/piba-broker.xml 后，按注释改掉所有
+  <改成…> 的值，再执行：
+
+      service\piba-broker.exe install     （需要管理员权限）
+      net start piba-broker
+
+  WinSW 的 %BASE% 会展开为 piba-broker.exe 所在目录（即本项目的 service/）。
+-->
+<service>
+  <id>piba-broker</id>
+  <name>pi Browser Assistant Broker</name>
+  <description>pi 浏览器助手的会话中转层：Chrome 扩展只保持一条连接（127.0.0.1 的 47860-47867 里某一个），多个 pi 会话都拨 47870 的 /piba/session 共用这一条链路。中转层是必需品：没有它 pi 就没有浏览器可用。紧急回退：net stop piba-broker; service\piba-broker.exe uninstall; 这时 pi 的 browser_* 会报 no broker listening 并提示 net start piba-broker；服务恢复后 pi 与扩展都会自己重连，不需要重启 pi。</description>
+
+  <!-- 你的 node.exe 绝对路径（服务账户是 LocalSystem，PATH 里通常没有 node）。
+       写绝对路径最稳，例如 C:\Program Files\nodejs\node.exe 或 nvm 目录下的 node.exe。 -->
+  <executable><改成你的 node.exe 绝对路径></executable>
+
+  <!-- broker 源码路径。把 <项目目录> 换成本仓库所在的绝对路径。 -->
+  <arguments>--experimental-strip-types <项目目录>\src\broker.ts</arguments>
+  <workingdirectory><项目目录></workingdirectory>
+
+  <!-- 服务账户默认是 LocalSystem，拿不到 USERPROFILE，所以数据目录必须显式给：
+       扩展与 pi 都是从这个目录读 token、读 broker.json 的，指错了就三方对不上。
+       <用户主目录> 通常是 C:\Users\<你的用户名>。 -->
+  <env name="PIWA_DATA_DIR" value="<用户主目录>\.pi\agent\pi-browser-assistant"/>
+  <env name="USERPROFILE" value="<用户主目录>"/>
+  <env name="HOME" value="<用户主目录>"/>
+  <env name="TEMP" value="<用户主目录>\AppData\Local\Temp"/>
+  <env name="TMP" value="<用户主目录>\AppData\Local\Temp"/>
+
+  <startmode>Automatic</startmode>
+  <logmode>reset</logmode>
+  <!-- 日志目录：改成 <项目目录>\logs\service（logs/ 已在 .gitignore 里） -->
+  <logpath><项目目录>\logs\service</logpath>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="20 sec"/>
+  <onfailure action="restart" delay="60 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <stoptimeout>20 sec</stoptimeout>
+</service>
