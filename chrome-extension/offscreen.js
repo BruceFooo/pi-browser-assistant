@@ -27,13 +27,29 @@ const RECONNECT_CAP_MS = 10000
 // reach out to the extension, so adoption has to be pulled from this side; 20s
 // keeps "start pi, use browser tools" nearly instant without hammering loopback.
 const PROBE_INTERVAL_MS = 20000
-const EXTENSION_VERSION = (() => {
+// The version this document reports in `hello`. chrome.runtime.getManifest() is not
+// available inside an offscreen document, so the old one-liner reported '0' forever and
+// the broker log read `browser extension linked (chromium v0)` - a current extension
+// looking like a stale one, which is the same trap src/version.ts documents for the pi
+// side. Keep the cheap path, and fall back to our own manifest over the extension
+// origin, which an offscreen page can read same-origin.
+let extensionVersion = (() => {
   try {
     return chrome.runtime.getManifest().version ?? '0'
   } catch {
     return '0'
   }
 })()
+if (extensionVersion === '0') {
+  void fetch(chrome.runtime.getURL('manifest.json'))
+    .then((response) => response.json())
+    .then((manifest) => {
+      if (typeof manifest?.version === 'string') extensionVersion = manifest.version
+    })
+    .catch(() => {
+      /* hello then says v0, as before */
+    })
+}
 
 /** port -> Channel. */
 const channels = new Map()
@@ -249,7 +265,7 @@ class Channel {
     this.socket.addEventListener('open', () => {
       if (ws !== this.socket) return
       note(`socket open on port ${this.port}, sending hello`)
-      this.send({ t: 'hello', token: this.config.token, info: { version: EXTENSION_VERSION, browser: 'chromium', extensionId: chrome.runtime.id } })
+      this.send({ t: 'hello', token: this.config.token, info: { version: extensionVersion, browser: 'chromium', extensionId: chrome.runtime.id } })
       this.helloTimer = setTimeout(() => {
         this.report({ connected: false, error: 'pi did not acknowledge hello', port: this.port })
         note(`pi on port ${this.port} accepted the socket but never answered hello`, 'error')

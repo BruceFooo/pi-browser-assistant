@@ -8,7 +8,8 @@
  *   - calls touching the same tab serialize ACROSS sessions, not just within one;
  *   - every pi on one browser sees one roster, and a pi leaving only shrinks it;
  *   - the roster frame reaches pi structured (extensionLinked / bridgePort / sessions);
- *   - a wrong token and a second pi on the same session key are both refused.
+ *   - a wrong token is refused, and a second socket for the same session key
+ *     replaces the first instead of counting as another pi.
  *
  * @module scripts/broker-unit
  */
@@ -215,6 +216,32 @@ try {
   send(bad.ws, { t: 'register', token: 'wrong', key: 'sess-bad' })
   const rejected = await bad.next((f) => f.t === 'register.reject')
   check(rejected.code === 'not-connected', `a bad token is refused (${rejected.code})`)
+
+  // one pi holding two sockets used to show up as two pi: the map is keyed by socket,
+  // and a socket the pi left behind answers pings on its own, so nothing dropped it.
+  const dup1 = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${token}`)
+  await dup1.opened
+  send(dup1.ws, { t: 'register', token, key: 'sess-dup', label: 'dup one', pid: 99 })
+  await dup1.next((f) => f.t === 'register.ok')
+  const dup2 = connect(`ws://127.0.0.1:${sessionPort}/piba/session?token=${token}`)
+  await dup2.opened
+  send(dup2.ws, { t: 'register', token, key: 'sess-dup', label: 'dup two', pid: 99 })
+  const okDup = await dup2.next((f) => f.t === 'register.ok')
+  check(okDup.sessionKey === 'sess-dup', 'a newer socket registering the same key is accepted')
+  const rosterDup = await dup2.next((f) => f.t === 'sessions' && Array.isArray(f.sessions))
+  check(
+    Array.isArray(rosterDup.sessions) && rosterDup.sessions.filter((entry) => entry.key === 'sess-dup').length === 1,
+    `one session key holds one roster entry (${JSON.stringify(rosterDup.sessions)})`,
+  )
+  const dup1Closed = await new Promise((resolve) => {
+    dup1.ws.addEventListener('close', () => resolve(true))
+    setTimeout(() => resolve(false), 2000)
+  })
+  check(dup1Closed, 'the older socket for that key is closed by the broker')
+  send(dup2.ws, { t: 'tool.call', id: 9, name: 'browser_get_text', args: {} })
+  const relayDup = await ext.next((f) => f.t === 'tool.call' && f.s === 'sess-dup')
+  const backDup = await dup2.next((f) => f.t === 'tool.result' && f.id === 9)
+  check(backDup.ok === true, 'the surviving socket keeps calling tools after the older one went')
 
   // The hand-off file is diagnostics only: pi finds the broker by probing the
   // fixed BROKER_PORT, and the extension learns the ports from GET /piba/config.

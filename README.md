@@ -7,7 +7,7 @@ Chrome/Edge browser:
 | --- | --- | --- |
 | pi side | `~/.pi/agent/extensions/pi-browser-assistant/` | pi extension: a shared browser link (`src/bridge.ts` over the broker) + 29 `browser_*` tools + `/piba` command |
 | middle layer | `src/broker.ts` (`npm run broker`, or `service/piba-broker.xml`) | `piba-broker`: keeps the one browser link and multiplexes every pi onto it |
-| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.7.0 |
+| browser side | `~/.pi/agent/extensions/pi-browser-assistant/chrome-extension/` | Manifest V3 extension **pi Browser Assistant** v0.7.1 |
 
 The pi side starts automatically with pi. The browser side you install once by hand.
 

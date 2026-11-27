@@ -582,10 +582,24 @@ export class PibaBroker {
     if (link.registerTimer !== undefined) clearTimeout(link.registerTimer)
     link.registerTimer = undefined
     link.key = frame.key
-    link.label = frame.label ?? frame.key.slice(0, 12)
+    // `||`, not `??`: pi can send an empty label, and an empty string would then win
+    // over the key prefix, leaving a blank row in the panel for a live session.
+    link.label = frame.label || frame.key.slice(0, 12)
     link.pid = typeof frame.pid === 'number' ? frame.pid : null
     link.tools = Array.isArray(frame.tools) ? frame.tools.filter((name) => typeof name === 'string') : []
     for (const name of link.tools) this.toolNames.add(name)
+
+    // The map is keyed by socket, so one pi holding two sockets is two roster
+    // entries: the panel then counts a pi that is not there. A stale socket can sit
+    // there for a long time, because the client answers protocol-level pings on its
+    // own and keepaliveSessions() only drops a socket that stops answering. The key
+    // names the session, so the newest socket for a key wins and the older one goes.
+    for (const older of [...this.sessions.values()]) {
+      if (older.id === link.id || older.key === '' || older.key !== link.key) continue
+      this.log(`dropping an older link for the same session: ${older.key.slice(0, 8)} (id ${older.id})`)
+      older.ws.close(CLOSE_POLICY, 'a newer link registered this session key')
+      this.dropSession(older)
+    }
 
     this.sendToSession(link, {
       t: 'register.ok',

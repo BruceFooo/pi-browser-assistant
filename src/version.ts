@@ -9,4 +9,4 @@
  * `scripts/protocol-unit.mjs` now fails if this string and `package.json` ever disagree,
  * so bump the version in `package.json` and here together.
  */
-export const VERSION = '0.7.0'
+export const VERSION = '0.7.1'
