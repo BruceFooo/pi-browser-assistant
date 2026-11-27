@@ -41,7 +41,7 @@ function showError(message) {
 function render(next) {
   status = next
   const connected = next.connected === true
-  const piCount = Number(next.piCount ?? (Array.isArray(next.piSessions) ? next.piSessions.length : 0))
+  const piCount = Number(next.piCount ?? 0)
   el.dot.className = `dot ${connected ? 'on' : next.lastError ? 'err' : ''}`
   el.state.textContent = connected
     ? (piCount > 1 ? `linked for ${piCount} pi sessions` : 'linked to pi')

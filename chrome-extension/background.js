@@ -60,6 +60,14 @@ function newConnection(key, port, instanceId) {
   }
 }
 
+/**
+ * The caller a side panel raw tool call answers to. It has no pi behind it, so it gets
+ * a connection record of its own (GLOSSARY: Connection) instead of borrowing whichever
+ * pi worked most recently - otherwise a click nobody asked for spends that pi's
+ * snapshot budget and rewrites its delta baseline.
+ */
+const PANEL_CALLER_KEY = 'panel'
+
 /** In-memory mirror of chrome.storage.session state (service worker restarts). */
 const memory = {
   /** connection key -> connection record (identity + caps only). */
@@ -115,7 +123,8 @@ function connectionList() {
  * @returns {object} a connection record (created when this is the first message).
  */
 function currentConnection() {
-  const known = connectionList()
+  // The panel's own caller is never "the pi to describe": it is not a pi.
+  const known = connectionList().filter((connection) => connection.key !== PANEL_CALLER_KEY)
   if (known.length === 0) return connectionFor('default')
   const linked = known.filter((connection) => connection.connected).sort((a, b) => b.seenAt - a.seenAt)
   if (linked.length > 0) return linked[0]
@@ -548,17 +557,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message === null || typeof message !== 'object' || typeof message.piba !== 'string') return undefined
   const kind = message.piba
   if (kind === 'call') {
-    // The offscreen document stamps which pi the call came from (the broker's
-    // session key, or the bridge port on a direct link) and the caps that pi
-    // advertised. The stamp is for attribution and for that pi's snapshot budget -
-    // never for scope: one followed tab, one set of pi-owned tabs, whoever asked.
+    // The offscreen document stamps which pi the call came from (the broker's session
+    // key) and the caps that pi advertised. The stamp is for attribution and for that
+    // pi's snapshot budget - never for scope: one followed tab, one set of pi-owned
+    // tabs, whoever asked (ADR-0002).
     const from = typeof message.session === 'string' && message.session !== ''
       ? message.session
       : (typeof message.port === 'number' ? message.port : null)
-    // A message that names no pi (a direct link, or a page that asked before the
-    // broker stamped anything) is answered with the caps of the pi that worked most
-    // recently, not with a fresh unnamed connection.
-    const caller = from === null ? currentConnection() : noteCall(from, message.instanceId ?? null)
+    // A call that names no pi is the side panel's raw tool call: it answers to its own
+    // caller, on the extension's own caps, so a panel click never spends a pi's budget
+    // or rewrites that pi's delta baseline.
+    const caller = from === null ? noteCall(PANEL_CALLER_KEY) : noteCall(from, message.instanceId ?? null)
     // Caps arrive with the call, so two pi never size each other's snapshots.
     if (message.caps !== null && typeof message.caps === 'object') {
       caller.caps = { ...caller.caps, ...message.caps }
@@ -967,7 +976,7 @@ async function paintBadge() {
     await chrome.action.setTitle({
       title: linked > 0
         ? `pi Browser Assistant: ${sharing > 0 ? `${sharing} pi session${sharing === 1 ? '' : 's'}` : 'pi'} driving one browser${memory.followed !== null ? ` (following tab ${memory.followed}${memory.followedBy ? ` by ${memory.followedBy}` : ''})` : ''}`
-        : 'pi Browser Assistant: not linked to pi (start pi, then reload this page)',
+        : 'pi Browser Assistant: no broker to dial (start it with `net start piba-broker`, then the link comes up on its own)',
     })
   } catch {
     /* badge is cosmetic */

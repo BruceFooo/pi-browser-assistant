@@ -112,8 +112,9 @@ export type ServerFrame =
        * Only the broker sends it: one extension socket now serves many sessions, and
        * the extension uses the key for attribution (badge, panel, logs) and for that
        * caller's snapshot delta baseline. It is not a scope: one followed tab and one
-       * set of pi-owned tabs are shared by every session (ADR-0002). A call without
-       * it means "whoever owns this socket", which is what a direct link always meant.
+       * set of pi-owned tabs are shared by every session (ADR-0002). The broker always
+       * stamps it; a call that arrives without one came from the side panel, which has
+       * its own caller identity (`panel`) rather than borrowing a pi's.
        */
       s?: string
       /**
@@ -272,9 +273,21 @@ export function parseSessionFrame(raw: string): SessionFrame | null {
       return typeof frame.id === 'number' ? (frame as unknown as SessionFrame) : null
     case 'ping':
     case 'pong':
-    case 'event':
-    case 'sessions':
       return frame as unknown as SessionFrame
+    case 'event':
+      return typeof frame.type === 'string' ? (frame as unknown as SessionFrame) : null
+    // The roster reaches pi STRUCTURED. It used to be a JSON string in `detail`, and a
+    // frame of the old shape parses happily, then lands as `extensionLinked: false` and
+    // zero pi sessions with nothing reported - which is how one broker restart once
+    // looked like every pi had vanished. Running two versions at once is not supported
+    // (ADR-0001), so refuse the old shape here instead of degrading in silence.
+    case 'sessions':
+      return typeof frame.extensionLinked === 'boolean'
+        && Array.isArray(frame.sessions)
+        && frame.sessions.every((entry) => typeof entry === 'object' && entry !== null
+          && typeof (entry as { key?: unknown }).key === 'string')
+        ? (frame as unknown as SessionFrame)
+        : null
     default:
       return null
   }

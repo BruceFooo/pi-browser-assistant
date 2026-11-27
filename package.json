@@ -1,6 +1,6 @@
 {
   "name": "pi-browser-assistant",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "description": "pi extension: browser tools backed by the pi Browser Assistant Chrome extension, plus aliyun ops and learning-mode skills.",
   "type": "module",

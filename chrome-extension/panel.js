@@ -84,7 +84,7 @@ function ask(message) {
 function renderStatus() {
   // One browser state for every pi (ADR-0002): the panel never asks which pi it is
   // talking about, because there is nothing per-pi to talk about.
-  const piCount = Number(state.piCount ?? (Array.isArray(state.piSessions) ? state.piSessions.length : 0))
+  const piCount = Number(state.piCount ?? 0)
   el.dot.classList.toggle('on', state.connected === true)
   el.status.textContent = state.connected
     ? (piCount > 1

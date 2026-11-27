@@ -1,6 +1,6 @@
 /**
- * The one version string the broker (`/piba/health`, `broker.json`) and the legacy
- * per-pi bridge (`/piba/config`) report.
+ * The one version string the broker reports: `/piba/health` and `broker.json` for pi,
+ * `/piba/config` for the extension.
  *
  * It used to be two hardcoded constants — `src/broker.ts` said 0.4.0 and
  * `src/bridge.ts` said 0.3.0 — and both drifted from `package.json` (0.5.0). That cost
@@ -9,4 +9,4 @@
  * `scripts/protocol-unit.mjs` now fails if this string and `package.json` ever disagree,
  * so bump the version in `package.json` and here together.
  */
-export const VERSION = '0.6.0'
+export const VERSION = '0.7.0'

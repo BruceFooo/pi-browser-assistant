@@ -152,13 +152,13 @@ export default function (pi: ExtensionAPI): void {
         'pi Browser Assistant',
         link === null
           ? `broker:   not running (${status.lastError ?? 'unknown'}) - start it with \`net start piba-broker\` or \`npm run broker\``
-          : `broker:   127.0.0.1:${link.brokerPort} -> one extension link, shared by ${Math.max(1, link.sessions)} pi session(s)`,
+          : `broker:   127.0.0.1:${link.brokerPort} -> one extension link, shared by ${link.sessions === 0 ? 'an unknown number of' : link.sessions} pi session(s)${link.sessions === 0 ? ' (the broker has sent no roster yet)' : ''}`,
         `link:     ${bridge.connected ? `registered as session ${link?.sessionKey.slice(0, 8)}` : `not registered (${status.lastError ?? 'the extension link is not up'})`}`,
         `browser:  ${link !== null && link.extensionLinked
           ? `one Chrome is linked to the broker${describeBrowser(status.extension)}`
           : 'no Chrome linked yet - load the extension and press Reconnect'}`,
         `sessions: ${roster.length === 0
-          ? 'this session is the only one the broker lists'
+          ? 'the broker has not sent a roster yet'
           : roster.map((s) => `${s.key.slice(0, 8)}${s.label ? ` (${s.label})` : ''}`).join('; ')}`,
         `last:     ${status.lastAction ?? '-'}`,
         `install:  chrome://extensions -> Developer mode -> Load unpacked -> ${bridge.chromeExtensionDir}`,
